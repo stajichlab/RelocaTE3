@@ -27,7 +27,7 @@ from RelocaTE3.longread.place import (
     JunctionHit, Part, TePiece, breakpoint_and_tsd, clip_junction_end, clip_piece,
     clip_segments, clip_te_hits, dedup_sites, families_in_order, insert_hits,
     junction_pieces, locate_gap, pick_junction, place_calls, spanning_segments,
-    split_composite, te_pieces, te_span,
+    split_composite, te_pieces, te_span, write_insert_fasta,
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams
 
@@ -1334,3 +1334,39 @@ def test_clip_only_large_target_gap_is_inconsistent(clip_world: dict) -> None:
     assert (s.placement, s.breakpoint, s.tsd) == (Placement.UNPLACED, GP - 3, "")
     assert stats == {**ZERO_STATS, "calls": 1, "unplaced": 1,
                      "junction_inconsistent": 1}  # fmt: skip
+
+
+# --- insert FASTA ------------------------------------------------------------------
+
+
+def test_write_insert_fasta(tmp_path: Path) -> None:
+    seq = "ACGT" * 30 + "GG"  # 122 bases: lines of 60, 60, 2
+    a = replace(_dsite("ref:Chr3:100", 100, families=("A", "B")), tsd="TTAAC",
+                te_sequence=seq)  # fmt: skip
+    b = replace(_dsite("ref:Chr3:200", 200, families=()), te_sequence="ACG",
+                placement=Placement.SINGLE_READ, split_from="c9")  # fmt: skip
+    empty = _dsite("ref:Chr3:300", 300)  # no te_sequence: no record
+    out = tmp_path / "S.te_insertions.fa"
+    assert write_insert_fasta(out, [a, empty, b]) == 2
+    assert out.read_text() == (
+        ">ref:Chr3:100 family=A,B tsd=TTAAC placement=consensus "
+        "call=call_ref:Chr3:100\n"
+        f"{seq[:60]}\n{seq[60:120]}\nGG\n"
+        ">ref:Chr3:200 family=. tsd=. placement=single_read call=call_ref:Chr3:200\n"
+        "ACG\n"
+    )
+    assert not (tmp_path / "S.te_insertions.fa.partial").exists()
+    with pytest.raises(FileExistsError):
+        write_insert_fasta(out, [a])
+    assert out.read_text().count(">") == 2
+
+
+def test_write_insert_fasta_removes_partial_on_failure(tmp_path: Path) -> None:
+    def boom():
+        yield replace(_dsite("x", 1), te_sequence="ACGT")
+        raise RuntimeError("boom")
+
+    out = tmp_path / "S.te_insertions.fa"
+    with pytest.raises(RuntimeError, match="boom"):
+        write_insert_fasta(out, boom())
+    assert list(tmp_path.iterdir()) == []

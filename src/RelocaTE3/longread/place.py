@@ -163,6 +163,7 @@ whole):
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import tempfile
@@ -1122,3 +1123,50 @@ def place_calls(
     if stats is not None:
         stats.update(counts)
     return out
+
+
+FASTA_WIDTH = 60
+
+
+def write_insert_fasta(path: str | os.PathLike[str], sites: Iterable[Site]) -> int:
+    """Write the TE sequence of every site that has one to a new FASTA file.
+
+    One record per site with a non-empty ``te_sequence``, in input order:
+    header ``>{site_id} family={families or .} tsd={tsd or .}
+    placement={placement} call={call_id}`` (families comma-joined), the
+    sequence in lines of :data:`FASTA_WIDTH` (60). Written to
+    ``<path>.partial`` and renamed; the partial file is removed on failure.
+
+    Args:
+        path: Output path; must not exist.
+        sites: Sites, consumed once.
+
+    Returns:
+        Number of records written.
+
+    Raises:
+        FileExistsError: If ``path`` (or ``<path>.partial``) already exists.
+    """
+    path = Path(path)
+    if os.path.lexists(path):
+        raise FileExistsError(f"refusing to overwrite {path}")
+    partial = Path(f"{path}.partial")
+    n = 0
+    with partial.open("x") as fh:
+        try:
+            for s in sites:
+                if not s.te_sequence:
+                    continue
+                fh.write(f">{s.site_id} family={','.join(s.families) or '.'} "
+                         f"tsd={s.tsd or '.'} placement={s.placement} "
+                         f"call={s.call.call_id}\n")  # fmt: skip
+                seq = s.te_sequence
+                for i in range(0, len(seq), FASTA_WIDTH):
+                    fh.write(f"{seq[i : i + FASTA_WIDTH]}\n")
+                n += 1
+        except BaseException:
+            fh.close()
+            partial.unlink(missing_ok=True)
+            raise
+    partial.replace(path)
+    return n
