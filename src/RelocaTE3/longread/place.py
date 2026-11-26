@@ -117,8 +117,11 @@ TE pieces is a reference copy):
     (``CONSENSUS`` or ``SINGLE_READ``) over ``UNPLACED``/``ONE_SIDED``,
     then to the smaller ``site_id`` (string order). The other gets
     ``FilterReason.DUPLICATE`` added to its call's filters and the kept
-    one is compared on. Sites that are not PASS are never touched. Order
-    and ``site_id`` stay; marked sites are counted as ``duplicate``.
+    one is compared on. Parts of one split call (the same non-empty
+    ``split_from``, rule 13) are separate insertions: a part is never
+    marked against another part of its call, and the later part becomes
+    the kept site. Sites that are not PASS are never touched. Order and
+    ``site_id`` stay; marked sites are counted as ``duplicate``.
 """
 
 from __future__ import annotations
@@ -587,6 +590,8 @@ def dedup_sites(sites: Sequence[Site], merge_window: int) -> list[Site]:
         k = kept.get(key)
         if k is None or s.breakpoint - sites[k].breakpoint > merge_window:
             kept[key] = i
+        elif s.split_from and s.split_from == sites[k].split_from:
+            kept[key] = i  # another part of the same split call: never a duplicate
         elif rank(s) < rank(sites[k]):
             dropped.add(k)
             kept[key] = i

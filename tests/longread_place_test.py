@@ -11,6 +11,7 @@ from __future__ import annotations
 import random
 import shutil
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pysam
@@ -980,6 +981,20 @@ def test_dedup_leaves_filtered_sites_alone() -> None:
     assert out == [big, small]
     assert _dups(dedup_sites([_dsite("a", 100, filters=low),
                               _dsite("b", 110, filters=low)], 50)) == []  # fmt: skip
+
+
+def test_dedup_never_marks_parts_of_one_split_call() -> None:
+    # Two same-family parts of one composite call 26 bp apart are two
+    # insertions, not a duplicate; a third site of another call 30 bp after
+    # the second part is compared with that part (the later kept one).
+    a = replace(_dsite("a", 100), split_from="c1")
+    b = replace(_dsite("b", 126), split_from="c1")
+    assert _dups(dedup_sites([a, b], 50)) == []
+    c = _dsite("c", 156, n_reads=2)
+    assert _dups(dedup_sites([a, b, c], 50)) == ["c"]
+    # Parts of different split calls are compared as usual.
+    d = replace(_dsite("d", 126, n_reads=2), split_from="c2")
+    assert _dups(dedup_sites([a, d], 50)) == ["d"]
 
 
 def test_dedup_rejects_negative_window() -> None:
