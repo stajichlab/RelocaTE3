@@ -197,3 +197,6 @@ work/
 
 # Long-read L3 gate run outputs (validation/longread_l3/run_gate.slurm)
 /validation/longread_l3/output/
+
+# Long-read L4 gate run outputs (validation/longread_l4/run_gate.slurm)
+/validation/longread_l4/output/
