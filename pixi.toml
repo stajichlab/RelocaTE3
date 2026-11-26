@@ -24,6 +24,12 @@ bedtools = ">=2.30"
 # TE-search stage on a full-size library.
 seqtk = ">=1.3"
 pysam = ">=0.20"
+# Long-read placement (lr-place) builds one consensus per call. abPOA is
+# preferred; the bioconda pyabpoa build needs AVX2 (SIGILL on older CPUs), so
+# RelocaTE3.longread.consensus probes it in a child process and falls back to
+# spoa.
+pyabpoa = ">=1.5.7"
+pyspoa = ">=0.3"
 pip = ">=26.1.2,<27"
 pytest = ">=7"
 

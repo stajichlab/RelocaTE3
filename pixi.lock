@@ -21,7 +21,9 @@ environments:
       - conda: https://conda.anaconda.org/bioconda/linux-64/htslib-1.24-ha79157c_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/k8-1.2-he8db53b_6.tar.bz2
       - conda: https://conda.anaconda.org/bioconda/linux-64/minimap2-2.31-h118bc1c_0.conda
+      - conda: https://conda.anaconda.org/bioconda/linux-64/pyabpoa-1.5.7-py312h9639c01_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/pysam-0.24.0-py312hf5ad864_1.conda
+      - conda: https://conda.anaconda.org/bioconda/linux-64/pyspoa-0.3.2-py312h734f728_1.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/samtools-1.24-h9dcdb79_1.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/seqtk-1.5-h577a1d6_1.tar.bz2
       - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
@@ -130,7 +132,9 @@ environments:
       - conda: https://conda.anaconda.org/bioconda/linux-64/htslib-1.23.1-h633afcb_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/k8-1.2-he8db53b_6.tar.bz2
       - conda: https://conda.anaconda.org/bioconda/linux-64/minimap2-2.31-h118bc1c_0.conda
+      - conda: https://conda.anaconda.org/bioconda/linux-64/pyabpoa-1.5.7-py312h9639c01_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/pysam-0.24.0-py312hf5ad864_0.conda
+      - conda: https://conda.anaconda.org/bioconda/linux-64/pyspoa-0.3.2-py312h734f728_1.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/samtools-1.23.1-ha83d96e_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/seqtk-1.5-h577a1d6_1.tar.bz2
       - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
@@ -327,7 +331,9 @@ environments:
       - conda: https://conda.anaconda.org/bioconda/osx-64/htslib-1.23.1-h09fbe89_0.conda
       - conda: https://conda.anaconda.org/bioconda/osx-64/k8-1.2-h2ec61ea_6.tar.bz2
       - conda: https://conda.anaconda.org/bioconda/osx-64/minimap2-2.31-h17d07ba_0.conda
+      - conda: https://conda.anaconda.org/bioconda/osx-64/pyabpoa-1.5.7-py313hda89df1_0.conda
       - conda: https://conda.anaconda.org/bioconda/osx-64/pysam-0.24.0-py313hd584dab_0.conda
+      - conda: https://conda.anaconda.org/bioconda/osx-64/pyspoa-0.3.2-py313h95f5313_1.conda
       - conda: https://conda.anaconda.org/bioconda/osx-64/samtools-1.23.1-head6495_0.conda
       - conda: https://conda.anaconda.org/bioconda/osx-64/seqtk-1.5-h7f84b70_1.tar.bz2
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.6.17-hbd8a1cb_0.conda
@@ -465,7 +471,9 @@ environments:
       - conda: https://conda.anaconda.org/bioconda/osx-arm64/htslib-1.23.1-h44a9eb5_0.conda
       - conda: https://conda.anaconda.org/bioconda/osx-arm64/k8-1.2-hda5e58c_6.tar.bz2
       - conda: https://conda.anaconda.org/bioconda/osx-arm64/minimap2-2.31-h6bd33b9_0.conda
+      - conda: https://conda.anaconda.org/bioconda/osx-arm64/pyabpoa-1.5.7-py313hc2bdd96_0.conda
       - conda: https://conda.anaconda.org/bioconda/osx-arm64/pysam-0.24.0-py313hae41486_0.conda
+      - conda: https://conda.anaconda.org/bioconda/osx-arm64/pyspoa-0.3.2-py313h05f0e27_1.conda
       - conda: https://conda.anaconda.org/bioconda/osx-arm64/samtools-1.23.1-hc612e98_0.conda
       - conda: https://conda.anaconda.org/bioconda/osx-arm64/seqtk-1.5-hba9b596_1.tar.bz2
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.6.17-hbd8a1cb_0.conda
@@ -728,7 +736,9 @@ environments:
       - conda: https://conda.anaconda.org/bioconda/linux-64/htslib-1.24-ha79157c_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/k8-1.2-he8db53b_6.tar.bz2
       - conda: https://conda.anaconda.org/bioconda/linux-64/minimap2-2.31-h118bc1c_0.conda
+      - conda: https://conda.anaconda.org/bioconda/linux-64/pyabpoa-1.5.7-py312h9639c01_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/pysam-0.24.0-py312hf5ad864_1.conda
+      - conda: https://conda.anaconda.org/bioconda/linux-64/pyspoa-0.3.2-py312h734f728_1.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/samtools-1.24-h9dcdb79_1.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/seqtk-1.5-h577a1d6_1.tar.bz2
       - conda: https://conda.anaconda.org/bioconda/noarch/multiqc-1.35-pyhdfd78af_2.conda
@@ -1047,6 +1057,24 @@ packages:
   purls: []
   size: 1041274
   timestamp: 1779234363154
+- conda: https://conda.anaconda.org/bioconda/linux-64/pyabpoa-1.5.7-py312h9639c01_0.conda
+  sha256: 1c18f099b7aa86bf0b0563fcdf16f71b1a8fde118ccf4dce3f9de70fa28ab610
+  md5: 8d379fe0f2d1c742c1ccba457123a7db
+  depends:
+  - __glibc >=2.17,<3.0.a0
+  - libgcc >=14
+  - libzlib >=1.3.2,<2.0a0
+  - python >=3.12,<3.13.0a0
+  - python_abi 3.12.* *_cp312
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/pyabpoa?source=hash-mapping
+  run_exports:
+    weak:
+    - pyabpoa >=1.5.7,<2.0a0
+  size: 209326
+  timestamp: 1788851071606
 - conda: https://conda.anaconda.org/bioconda/linux-64/pysam-0.24.0-py312hf5ad864_0.conda
   sha256: 2ca1a2f1f41e6ecebdb91810d19a90062a43cc77f63624f2a3ba48c6b3fe6431
   md5: 60da61a7b109d39c78ecef7dc0d574b1
@@ -1081,6 +1109,24 @@ packages:
   license: MIT
   size: 3908681
   timestamp: 1781873141976
+- conda: https://conda.anaconda.org/bioconda/linux-64/pyspoa-0.3.2-py312h734f728_1.conda
+  sha256: 28745a994c192aa6baa675e07f161516e5f373814564c6ff515afa9ce86ca291
+  md5: f7e1b3df53bd8a29f34224aa805e0d59
+  depends:
+  - libgcc >=14
+  - libstdcxx >=14
+  - libzlib >=1.3.1,<2.0a0
+  - python >=3.12,<3.13.0a0
+  - python_abi 3.12.* *_cp312
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/pyspoa?source=hash-mapping
+  run_exports:
+    weak:
+    - pyspoa >=0.3.2,<0.4.0a0
+  size: 146874
+  timestamp: 1772013189678
 - conda: https://conda.anaconda.org/bioconda/linux-64/samtools-1.23.1-ha83d96e_0.conda
   sha256: 2cb721907a2df7c54580298d655ae7587dbed593bd5536fa8ef4a22c9ae2a496
   md5: 89624fbd17c069abcbc8b19b96d497a0
@@ -1289,6 +1335,23 @@ packages:
   purls: []
   size: 439746
   timestamp: 1779235386770
+- conda: https://conda.anaconda.org/bioconda/osx-64/pyabpoa-1.5.7-py313hda89df1_0.conda
+  sha256: 3c769b13fdc82121ac650b8bfa83e3dd10b72668059be809d3815bbf31d2097c
+  md5: 93681fd7f06ffac65080d6ad54427abe
+  depends:
+  - __osx >=10.13
+  - libzlib >=1.3.2,<2.0a0
+  - python >=3.13,<3.14.0a0
+  - python_abi 3.13.* *_cp313
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/pyabpoa?source=hash-mapping
+  run_exports:
+    weak:
+    - pyabpoa >=1.5.7,<2.0a0
+  size: 187720
+  timestamp: 1788853391807
 - conda: https://conda.anaconda.org/bioconda/osx-64/pysam-0.24.0-py313hd584dab_0.conda
   sha256: 597f9297fa682b4fbf42a5f5857eeb26f6ede04a838d96f9cf366fc5fe3ee631
   md5: 177e778503797c99d3609bdd3b9f810e
@@ -1304,6 +1367,23 @@ packages:
   license: MIT
   size: 3580775
   timestamp: 1777331238079
+- conda: https://conda.anaconda.org/bioconda/osx-64/pyspoa-0.3.2-py313h95f5313_1.conda
+  sha256: daa12f87477464a2e76ad478e18c91e56af937b2de984e552067967f3b063d6b
+  md5: f119e7cb429dc91e7c7243ce548df555
+  depends:
+  - libcxx >=19
+  - libzlib >=1.3.1,<2.0a0
+  - python >=3.13,<3.14.0a0
+  - python_abi 3.13.* *_cp313
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/pyspoa?source=hash-mapping
+  run_exports:
+    weak:
+    - pyspoa >=0.3.2,<0.4.0a0
+  size: 149285
+  timestamp: 1772095671384
 - conda: https://conda.anaconda.org/bioconda/osx-64/samtools-1.23.1-head6495_0.conda
   sha256: 8c3ff4c331f82049446521fd9f00d8a6010ba65f69c38250860ac320d4fdbe55
   md5: b4af8fd57180f7d7c20048f0c3359736
@@ -1436,6 +1516,23 @@ packages:
   purls: []
   size: 388123
   timestamp: 1779234042057
+- conda: https://conda.anaconda.org/bioconda/osx-arm64/pyabpoa-1.5.7-py313hc2bdd96_0.conda
+  sha256: a2236699d16fe14eabe30354bcc7708f6491f6c8b8c1d28bf18e2657f07e0972
+  md5: d5ce0bf050790dd5d4dca77bbdd2056e
+  depends:
+  - __osx >=11.0
+  - libzlib >=1.3.2,<2.0a0
+  - python >=3.13,<3.14.0a0
+  - python_abi 3.13.* *_cp313
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/pyabpoa?source=hash-mapping
+  run_exports:
+    weak:
+    - pyabpoa >=1.5.7,<2.0a0
+  size: 156622
+  timestamp: 1788850694956
 - conda: https://conda.anaconda.org/bioconda/osx-arm64/pysam-0.24.0-py313hae41486_0.conda
   sha256: 32c8cdb2413c9c91c72cf2bec3c1ffa085806b2f0855c71aa2ec0562c4e3ac39
   md5: 385ec558809cbd401283d32d608cbd4b
@@ -1451,6 +1548,23 @@ packages:
   license: MIT
   size: 3565765
   timestamp: 1777325715625
+- conda: https://conda.anaconda.org/bioconda/osx-arm64/pyspoa-0.3.2-py313h05f0e27_1.conda
+  sha256: 1d13253ba7d4dd15c165352388583e4d6abbc69020603a6d09613c711ea9829b
+  md5: 750804549ae7ecae3a931124055eb0f1
+  depends:
+  - libcxx >=19
+  - libzlib >=1.3.1,<2.0a0
+  - python >=3.13,<3.14.0a0
+  - python_abi 3.13.* *_cp313
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/pyspoa?source=hash-mapping
+  run_exports:
+    weak:
+    - pyspoa >=0.3.2,<0.4.0a0
+  size: 127782
+  timestamp: 1772018569308
 - conda: https://conda.anaconda.org/bioconda/osx-arm64/samtools-1.23.1-hc612e98_0.conda
   sha256: f5658dba11d98101f8c3e52de87fce4c28da12aeaf80e3c7d9f5727bef29ab4d
   md5: 91112ce67a49fe4a636be59656dbc9ec
