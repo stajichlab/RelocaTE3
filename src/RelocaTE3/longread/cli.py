@@ -632,7 +632,9 @@ def _menu_lr_place(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                         "word of the header")  # fmt: skip
     parser.add_argument("--consensus-engine", choices=ENGINES, default="auto",
                         help="Consensus tool: abpoa, spoa, or auto (abpoa when "
-                        "it runs on this CPU, else spoa)")  # fmt: skip
+                        "it runs on this CPU, else spoa). abpoa and spoa can "
+                        "give different sites; pin the engine for "
+                        "reproducible runs across machines")  # fmt: skip
     parser.add_argument("--merge-window", type=int, default=None,
                         help="Largest breakpoint distance (bp) between two "
                         "same-family sites of one insertion (default: the "

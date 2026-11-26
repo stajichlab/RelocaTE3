@@ -178,7 +178,10 @@ whole):
 Consensus runs in :func:`consensuses`: in this process for one thread,
 else in a pool of ``threads`` worker processes; the sites do not depend on
 ``threads``, but peak memory grows with it (each spoa/abPOA worker holds its
-own alignment matrices).
+own alignment matrices). The sites do depend on the engine: abPOA and spoa
+can build different consensuses, so ``auto`` can give different results on
+machines with and without AVX2; the engine used is recorded in the
+``lr-sites`` metadata, and a fixed engine gives reproducible runs.
 """
 
 from __future__ import annotations
