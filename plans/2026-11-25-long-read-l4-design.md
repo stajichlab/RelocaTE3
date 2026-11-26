@@ -21,7 +21,7 @@ insertions, and places clip-only calls.
 | Clip-only test data | New ONT-HQ short-read set (mean ~4 kb, 20x, plus control) for the same Chr3 truth genome. Simulation code lives in `simulate_data`; the data is built in `make_simulation_new`; RelocaTE3 only symlinks it. Clip-only gate thresholds set after a baseline run (proposed: recall >= 0.80, precision >= 0.95) |
 | Adjacent insertions | In scope: split a composite consensus insert into separate calls when genome sequence separates the TE pieces. Nested TEs (no genome between) are flagged with an ordered family list, not split |
 | Structure | Approach A: new stage `lr-place` after `lr-call`. Rejected: folding placement into `lr-call` (filter changes would rerun consensus); consensus per cluster before calling (runs on filtered clusters; reworks L3's merge/vote) |
-| Consensus engine | abPOA via `pyabpoa` (proposal decision 3, 2026-11-13), behind `consensus(seqs)` so spoa can be swapped in. bioconda has 1.5.7 for linux-64, osx-64, osx-arm64 (checked 2026-11-25) |
+| Consensus engine (decided 2026-11-26) | `auto`: abPOA (`pyabpoa`) when it loads, else spoa (`pyspoa`) with a warning; `--consensus-engine auto\|abpoa\|spoa`; engine recorded in the output metadata. Reason: the bioconda abPOA build needs AVX2 and dies with SIGILL (uncatchable) on the cluster's Opteron 6376 nodes (`batch`/`preempt`); spoa runs everywhere. Measured 2026-11-25 on one EPYC node, 20x: same accuracy; abPOA 19–37 s and 1.3–1.6 GB vs spoa 132–155 s and 5.2 GB. abPOA is probed in a subprocess so a crash cannot kill the run |
 
 ## Data flow
 
@@ -61,7 +61,14 @@ lr-place:  per call -> read segments -> abPOA consensus
    end of the left piece's alignment (truth convention: TSD =
    `reference[breakpoint - L : breakpoint]`). `tsd` = reference bases from
    the right piece's alignment start to `breakpoint` (empty if none).
-   minimap2 settings are measured on the panel first, as in L3.
+   **TE ends win over chance matches (measured 2026-11-25):** the
+   consensus is annotated against the TE library first; the left
+   alignment is trimmed back to where the TE starts in the consensus and
+   the right alignment forward to where it ends. Without this, a TE whose
+   first/last bases happen to match the flanking genome shifts the call:
+   20x exact breakpoint 72% / exact TSD 49% untrimmed vs 97% / 94% trimmed
+   (HiFi and ONT-HQ alike). Junction pieces: `minimap2 -c -x map-ont
+   --secondary=no` vs the genome.
 4. **Insert annotation:** consensus insert (minus one TSD copy) vs the TE
    library with L3's annotation code. One family: keep it; `insert_length`
    and TE coordinates from the consensus. Composite (two TE pieces with a
