@@ -376,7 +376,9 @@ class Site:
 
     ``breakpoint`` is the 0-based insertion point (TSD =
     reference[breakpoint - len(tsd) : breakpoint]); for an unplaced site it is
-    the call's position. ``families`` is the ordered list of TE families in
+    the call's position, and for a one-sided site placed from its right
+    junction only it is the start of the right flank (the TSD start, not
+    the insertion point). ``families`` is the ordered list of TE families in
     the insert (one item unless nested). ``split_from`` names the original
     call when a composite insert was split, else "". ``te_sequence`` is the
     consensus TE sequence (written to FASTA, not to the table).

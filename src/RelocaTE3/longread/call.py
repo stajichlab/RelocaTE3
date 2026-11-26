@@ -352,7 +352,9 @@ def _make_call(group: list[Cluster], facts: Mapping[str, SignatureFacts],
         call_id="",
         locus=Locus(key[0], key[1], position, position, "+"),
         tier=CallTier.SPANNING if spanning else CallTier.CLIP_ONLY,
-        filters=tuple(r for r in FilterReason if checks.get(r, False)),
+        # DUPLICATE is set later, by lr-place (dedup_sites), never here.
+        filters=tuple(r for r in FilterReason
+                      if r is not FilterReason.DUPLICATE and checks[r]),  # fmt: skip
         family=vote.family,
         te_strand=vote.strand,
         family_fraction=vote.family_fraction,

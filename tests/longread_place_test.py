@@ -23,9 +23,10 @@ from RelocaTE3.longread.model import (
     Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
-    CLIP_TAKE, FLANK, JUNCTION_INSERT, MAX_READS, MAX_TSD, MIN_CLIP, MIN_GAP, WINDOW,
+    CLIP_TAKE, FLANK, GAP_HAMMING_MIN, JUNCTION_INSERT, MAX_READS, MAX_TSD, MIN_CLIP,
+    MIN_GAP, WINDOW,
     JunctionHit, Part, TePiece, breakpoint_and_tsd, clip_junction_end, clip_piece,
-    clip_segments, clip_te_hits, dedup_sites, families_in_order, insert_hits,
+    clip_segments, clip_side_family, clip_te_hits, consensuses, dedup_sites, families_in_order, insert_hits,
     junction_pieces, locate_gap, pick_junction, place_calls, spanning_segments,
     split_composite, te_pieces, te_span, write_insert_fasta,
 )  # fmt: skip
@@ -292,7 +293,7 @@ def test_locate_gap_exact_leftmost(ref: str) -> None:
     g = ref[P - 5 : P + 26]
     assert locate_gap(g, w, OFF, P) == P - 5
     # Two exact copies in the window: the leftmost wins.
-    doubled = w[: P - OFF + 100] + g + w[P - OFF + 100 + len(g) :]
+    doubled = w[: P - OFF + 30] + g + w[P - OFF + 30 + len(g) :]
     assert locate_gap(g, doubled, OFF, P) == P - 5
     assert locate_gap(g, w.lower(), OFF, P) == P - 5
 
@@ -312,25 +313,33 @@ def test_locate_gap_hamming_up_to_ten_percent(ref: str) -> None:
     assert locate_gap(mutate(g, [2, 9, 15, 28]), w, OFF, P) is None
 
 
+def test_locate_gap_short_gap_needs_exact_match(ref: str) -> None:
+    # Gaps under GAP_HAMMING_MIN (20) bp must match exactly.
+    assert GAP_HAMMING_MIN == 20
+    w = _window(ref)
+    g = ref[P - 5 : P + 14]  # 19 bp
+    assert locate_gap(g, w, OFF, P) == P - 5
+    bad = g[:9] + ("A" if g[9] != "A" else "C") + g[10:]
+    assert locate_gap(bad, w, OFF, P) is None
+    g20 = ref[P - 5 : P + 15]
+    bad20 = g20[:9] + ("A" if g20[9] != "A" else "C") + g20[10:]
+    assert locate_gap(bad20, w, OFF, P) == P - 5
+
+
 def test_locate_gap_hamming_ties_go_left() -> None:
-    # Window = 100 C + ACGTAAAAAT + 100 C + ACGTAAAAAG + 100 C; the gap
-    # ACGTAAAAAA is one mismatch from both copies -> the left one.
-    w = "C" * 100 + "ACGTAAAAAT" + "C" * 100 + "ACGTAAAAAG" + "C" * 100
-    assert locate_gap("ACGTAAAAAA", w, 0, 150) == 100
+    # Two 20 bp copies, each one mismatch from the gap, starting 15 bp
+    # before and 35 bp after the anchor 115 -> the left one.
+    a = "ACGT" + "A" * 15
+    w = "C" * 100 + a + "T" + "C" * 30 + a + "G" + "C" * 100
+    assert locate_gap(a + "A", w, 0, 115) == 100
 
 
-def test_locate_gap_searches_only_within_window_of_position(ref: str) -> None:
-    # The fetched reference reaches past position + WINDOW, but the search
-    # stops there.
-    full = ref
-    g = ref[P + WINDOW + 10 : P + WINDOW + 40]
-    assert locate_gap(g, full, 0, P) is None
-    assert locate_gap(g, full, 0, P + 100) == P + WINDOW + 10
-    g = ref[P - WINDOW - 40 : P - WINDOW - 10]
-    assert locate_gap(g, full, 0, P) is None
-    # A match ending exactly at position + WINDOW is inside.
-    g = ref[P + WINDOW - 30 : P + WINDOW]
-    assert locate_gap(g, full, 0, P) == P + WINDOW - 30
+def test_locate_gap_searches_only_within_max_tsd_of_anchor(ref: str) -> None:
+    # A match must start within MAX_TSD (50) bp of the anchor.
+    for start, found in ((P + 50, True), (P + 51, False), (P - 50, True),
+                         (P - 51, False)):  # fmt: skip
+        g = ref[start : start + 30]
+        assert locate_gap(g, ref, 0, P) == (start if found else None)
 
 
 P2 = P + 26  # second insertion of a composite pair
@@ -348,7 +357,7 @@ def test_split_composite_two_insertions(ref: str) -> None:
     pieces = [TePiece("teA", 200, 500), TePiece("teB", 531, 731)]
     assert cons[500:531] == ref[P - 5 : P2]
     # bp from the left junction is P; the right start is P2 - 3.
-    parts = split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF, P)
+    parts = split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF)
     assert parts == [Part(P, ref[P - 5 : P], ("teA",), 200, 500),
                      Part(P2, ref[P2 - 3 : P2], ("teB",), 531, 731)]  # fmt: skip
 
@@ -362,7 +371,7 @@ def test_split_composite_right_start_after_breakpoint_gives_empty_tsd(
         ref[P - 200 : P] + "A" * 300 + ref[P + 2 : P2] + "C" * 200 + ref[P2 : P2 + 200]
     )
     pieces = [TePiece("teA", 200, 500), TePiece("teB", 524, 724)]
-    parts = split_composite(pieces, cons, P, P2 + 1, _window(ref), OFF, P)
+    parts = split_composite(pieces, cons, P, P2 + 1, _window(ref), OFF)
     assert parts == [Part(P, "", ("teA",), 200, 500),
                      Part(P2, "", ("teB",), 524, 724)]  # fmt: skip
 
@@ -376,7 +385,7 @@ def test_split_composite_three_parts_and_small_gaps(ref: str) -> None:
             + g2 + "T" * 100 + ref[p3 - 4 : p3 + 200])  # fmt: skip
     pieces = [TePiece("teA", 200, 300), TePiece("teB", 331, 431),
               TePiece("teC", 434, 534), TePiece("teD", 577, 677)]  # fmt: skip
-    parts = split_composite(pieces, cons, P, p3 - 4, _window(ref), OFF, P)
+    parts = split_composite(pieces, cons, P, p3 - 4, _window(ref), OFF)
     assert parts == [
         Part(P, ref[P - 5 : P], ("teA",), 200, 300),
         Part(P2, ref[P2 - 3 : P2], ("teB", "teC"), 331, 534),
@@ -388,7 +397,7 @@ def test_split_composite_merges_repeated_family_in_a_part(ref: str) -> None:
     cons = _composite(ref, "A" * 300, "C" * 200)
     pieces = [TePiece("teA", 200, 300), TePiece("teA", 303, 500),
               TePiece("teB", 531, 731)]  # fmt: skip
-    parts = split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF, P)
+    parts = split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF)
     assert parts is not None
     assert [(p.families, p.start, p.end) for p in parts] == [
         (("teA",), 200, 500), (("teB",), 531, 731)]  # fmt: skip
@@ -398,16 +407,48 @@ def test_split_composite_none_without_qualifying_gap(ref: str) -> None:
     w = _window(ref)
     cons = _composite(ref, "A" * 300, "C" * 200)
     # One piece, or adjacent pieces (Retro1 + mPing + Retro1, no gap).
-    assert split_composite([TePiece("teA", 200, 731)], cons, P, P2 - 3, w, OFF,
-                           P) is None  # fmt: skip
+    assert split_composite([TePiece("teA", 200, 731)], cons, P, P2 - 3, w, OFF) is None  # fmt: skip
     nested = [TePiece("Retro1", 200, 400), TePiece("mPing", 400, 500),
               TePiece("Retro1", 505, 731)]  # fmt: skip
-    assert split_composite(nested, cons, P, P2 - 3, w, OFF, P) is None
+    assert split_composite(nested, cons, P, P2 - 3, w, OFF) is None
     # A 9 bp gap is too small; overlapping pieces have no gap.
     assert split_composite([TePiece("teA", 200, 522), TePiece("teB", 531, 731)],
-                           cons, P, P2 - 3, w, OFF, P) is None  # fmt: skip
+                           cons, P, P2 - 3, w, OFF) is None  # fmt: skip
     assert split_composite([TePiece("teA", 200, 600), TePiece("teB", 531, 731)],
-                           cons, P, P2 - 3, w, OFF, P) is None  # fmt: skip
+                           cons, P, P2 - 3, w, OFF) is None  # fmt: skip
+
+
+def test_split_composite_needs_increasing_breakpoints(ref: str) -> None:
+    # The gap ref[P-5:P2] ends at P2 = P + 26: the second part's breakpoint.
+    # A first breakpoint at or after it gives no split.
+    cons = _composite(ref, "A" * 300, "C" * 200)
+    pieces = [TePiece("teA", 200, 500), TePiece("teB", 531, 731)]
+    w = _window(ref)
+    assert split_composite(pieces, cons, P2, P2 - 3, w, OFF) is None
+    assert split_composite(pieces, cons, P2 - 1, P2 - 3, w, OFF) is not None
+
+
+def test_split_composite_ignores_far_copy_of_the_gap(ref: str) -> None:
+    # An exact copy of the gap 800 bp before the site, leftmost in the old
+    # +-1000 bp search, is out of reach; the copy at the site splits.
+    w = _window(ref)
+    g = ref[P - 5 : P2]
+    far = P - 805 - OFF
+    w2 = w[:far] + g + w[far + len(g) :]
+    cons = _composite(ref, "A" * 300, "C" * 200)
+    pieces = [TePiece("teA", 200, 500), TePiece("teB", 531, 731)]
+    parts = split_composite(pieces, cons, P, P2 - 3, w2, OFF)
+    assert parts is not None
+    assert [(p.breakpoint, p.tsd) for p in parts] == [(P, ref[P - 5 : P]),
+                                                      (P2, ref[P2 - 3 : P2])]  # fmt: skip
+
+
+def test_split_composite_same_family_gap_absent_is_one_site(ref: str) -> None:
+    # Two teA pieces 31 bp apart whose gap is not near the site: no split.
+    gap = _rand(31, random.Random(98))
+    cons = _composite(ref, "A" * 300, "A" * 200, gap=gap)
+    pieces = [TePiece("teA", 200, 500), TePiece("teA", 531, 731)]
+    assert split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF) is None
 
 
 def test_split_composite_none_when_gap_not_in_reference(ref: str) -> None:
@@ -415,20 +456,20 @@ def test_split_composite_none_when_gap_not_in_reference(ref: str) -> None:
     assert locate_gap(gap, _window(ref), OFF, P) is None
     cons = _composite(ref, "A" * 300, "C" * 200, gap=gap)
     pieces = [TePiece("teA", 200, 500), TePiece("teB", 531, 731)]
-    assert split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF, P) is None
+    assert split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF) is None
 
 
 def test_split_composite_none_when_a_tsd_is_too_long(ref: str) -> None:
     cons = _composite(ref, "A" * 300, "C" * 200)
     pieces = [TePiece("teA", 200, 500), TePiece("teB", 531, 731)]
     w = _window(ref)
-    # Gap found at P - 5: a breakpoint 46 bp after it is too far (51 > 50)...
-    assert split_composite(pieces, cons, P + 46, P2 - 3, w, OFF, P) is None
-    assert split_composite(pieces, cons, P + 45, P2 - 3, w, OFF, P) is not None
+    # The gap starts at P - 5: from a breakpoint 46 bp after it, it is out
+    # of reach (51 > 50)...
+    assert split_composite(pieces, cons, P + 46, P2 - 3, w, OFF) is None
     # ... and so is a right start 51 bp before bp2 = P2.
-    assert split_composite(pieces, cons, P, P2 - 51, w, OFF, P) is None
-    assert split_composite(pieces, cons, P, P2 + 51, w, OFF, P) is None
-    assert split_composite(pieces, cons, P, P2 - 50, w, OFF, P) is not None
+    assert split_composite(pieces, cons, P, P2 - 51, w, OFF) is None
+    assert split_composite(pieces, cons, P, P2 + 51, w, OFF) is None
+    assert split_composite(pieces, cons, P, P2 - 50, w, OFF) is not None
 
 
 # --- pick_junction --------------------------------------------------------------
@@ -656,8 +697,9 @@ def test_place_calls_consensus(world: dict) -> None:
     assert s.call.call_id == "ref:Chr3:9993"
     # consensus = 200 + TE (1000) + TSD (5) + 200 when the reads agree.
     assert s.consensus_length == 1405
-    assert s.insert_length == 1005
+    # insert_length is the TE span, i.e. len(te_sequence).
     assert abs(len(s.te_sequence) - 1000) <= 5
+    assert s.insert_length == len(s.te_sequence)
     assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1}
     assert not list(world["dir"].glob(".lr-place.*"))
 
@@ -838,7 +880,7 @@ def test_consensus_without_te_hit_keeps_call_family(world: dict) -> None:
                 stats, lib=world["other"])  # fmt: skip
     assert (s.placement, s.breakpoint) == (Placement.CONSENSUS, GP)
     assert s.families == ("synTE",)
-    assert s.te_sequence == ""
+    assert (s.te_sequence, s.insert_length) == ("", 0)
     assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1, "te_unannotated": 1}
     (s,) = _run(world, [_call("c1", ["k1"], GP, family=NO_HIT)],
                 [_cluster("k1", sigs, GP)], sigs, lib=world["other"])  # fmt: skip
@@ -998,6 +1040,15 @@ def test_dedup_never_marks_parts_of_one_split_call() -> None:
     # Parts of different split calls are compared as usual.
     d = replace(_dsite("d", 126, n_reads=2), split_from="c2")
     assert _dups(dedup_sites([a, d], 50)) == ["d"]
+
+
+def test_dedup_split_sibling_survives_when_its_part_loses() -> None:
+    # d (9 reads) beats part a of split call c1; part b is a separate
+    # insertion and is not compared with d, which stands for a.
+    a = replace(_dsite("a", 100), split_from="c1")
+    b = replace(_dsite("b", 126), split_from="c1")
+    d = _dsite("d", 101, n_reads=9)
+    assert _dups(dedup_sites([a, b, d], 50)) == ["a"]
 
 
 def test_dedup_rejects_negative_window() -> None:
@@ -1193,6 +1244,14 @@ def test_clip_junction_end_right_trims_forward_to_te_end() -> None:
     assert clip_junction_end(hit, 500, [], "right") == GP - 7
 
 
+def test_clip_side_family_is_nearest_the_junction() -> None:
+    # Left side: the first family in query order; right side: the last.
+    hits = [_hit("B", 150, 300, 500), _hit("A", 0, 150, 500), _hit(NO_HIT, 0, 0)]
+    assert clip_side_family(hits, "left") == "A"
+    assert clip_side_family(hits, "right") == "B"
+    assert clip_side_family([], "right") is None
+
+
 CLIP_LENGTHS = (350, 800, 2000)
 
 
@@ -1252,8 +1311,8 @@ def test_clip_only_both_sides_gives_breakpoint_and_tsd(clip_world: dict) -> None
     assert (s.placement, s.breakpoint, s.tsd) == (Placement.CONSENSUS, GP,
                                                   g[GP - 5 : GP])  # fmt: skip
     assert s.families == ("synTE",)
-    # Each side's consensus is 200 flank + 300 clip bases.
-    assert (s.te_sequence, s.insert_length, s.consensus_length) == ("", 0, 1000)
+    # consensus_length is the left consensus: 200 flank + 300 clip bases.
+    assert (s.te_sequence, s.insert_length, s.consensus_length) == ("", 0, 500)
     assert s.site_id == f"ref:Chr3:{GP}"
     assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1}
     assert not list(clip_world["dir"].glob(".lr-place.*"))
@@ -1370,3 +1429,43 @@ def test_write_insert_fasta_removes_partial_on_failure(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="boom"):
         write_insert_fasta(out, boom())
     assert list(tmp_path.iterdir()) == []
+
+
+@needs_minimap2
+def test_place_calls_threads_give_identical_sites(world: dict,
+                                                  clip_world: dict) -> None:  # fmt: skip
+    # Spanning calls and a clip-only call (two side consensuses) give the
+    # same sites with consensus in a 2-process pool as in-process.
+    rng = random.Random(5)
+    sigs = [_read_sig(world, f"s{i}", f"r{i}", rng) for i in range(3)]
+    calls = [_call("c1", ["k1"], GP), _call("c2", ["k1"], GP + 2)]
+    clusters = {"k1": _cluster("k1", sigs, GP)}
+
+    def run(threads: int) -> list[Site]:
+        return place_calls(calls, clusters, {s.signature_id: s for s in sigs},
+                           world["gfa"], world["lib"], engine="spoa",
+                           threads=threads, workdir=world["dir"],
+                           merge_window=MERGE)  # fmt: skip
+
+    assert run(2) == run(1)
+    csigs = _clip_sigs(clip_world, ClipSide.RIGHT) + _clip_sigs(clip_world,
+                                                                ClipSide.LEFT)  # fmt: skip
+    call = _call("c1", ["k1"], GP - 3, tier=CallTier.CLIP_ONLY)
+
+    def clip_run(threads: int) -> list[Site]:
+        return place_calls([call], {"k1": _cluster("k1", csigs, GP - 3)},
+                           {s.signature_id: s for s in csigs}, clip_world["gfa"],
+                           clip_world["lib"], engine="spoa", threads=threads,
+                           workdir=clip_world["dir"], merge_window=MERGE)  # fmt: skip
+
+    assert clip_run(2) == clip_run(1)
+
+
+def test_consensuses_pool_matches_in_process() -> None:
+    rng = random.Random(4)
+    base = [_rand(400, rng) for _ in range(3)]
+    groups = [[_sub(b, 0.02, rng) for _ in range(4)] for b in base] + [["acgt"]]
+    one = consensuses(groups, "spoa", 1)
+    assert one[-1] == "ACGT"
+    assert consensuses(groups, "spoa", 3) == one
+    assert consensuses([], "spoa", 2) == []

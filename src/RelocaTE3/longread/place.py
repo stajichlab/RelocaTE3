@@ -65,8 +65,9 @@ Run (:func:`place_calls`):
    and TE sequence, zero lengths; it is counted as ``junction_unaligned``.
    A call whose junctions are inconsistent (rule 6) is ``UNPLACED`` the
    same way and counted as ``junction_inconsistent``.
-10. Placed sites: ``insert_length = max(0, cons_len - 2 * FLANK)``;
-    ``te_sequence`` is the consensus over the TE span; ``families`` are the
+10. Placed sites: ``insert_length`` is the TE span's length (``end -
+    start``, rule 5; 0 without a span) and ``te_sequence`` the consensus
+    over that span; ``families`` are the
     families of the insert hits (rule 5) in query order with consecutive
     repeats merged (:func:`families_in_order`), more than one being a
     nested insert (counted as ``nested``). A consensus with no insert
@@ -90,20 +91,25 @@ TE pieces is a reference copy):
 13. Split (:func:`split_composite`, before rule 6's ``MAX_TSD`` check, so
     pairs over 50 bp apart are not lost as inconsistent): for consecutive
     pieces with an uncovered gap ``g = cons[P1.end : P2.start]`` of at
-    least ``MIN_GAP`` (10) bp, ``g`` is searched in the reference
-    positions ``[position - WINDOW, position + WINDOW)``
-    (:func:`locate_gap`): the leftmost exact match (case-insensitive),
-    else the match with the fewest mismatches at the same length,
+    least ``MIN_GAP`` (10) bp, ``g`` is searched next to the breakpoint
+    of the part it would end (``bp`` for the first found gap, then ``s +
+    len(g)`` of the previous found gap): a match must start within
+    ``MAX_TSD`` bp of it, i.e. lie in ``[prev - MAX_TSD, prev + MAX_TSD +
+    len(g))`` (:func:`locate_gap`). The leftmost exact match
+    (case-insensitive) wins; for gaps of at least ``GAP_HAMMING_MIN``
+    (20) bp, else the match with the fewest mismatches at the same length,
     leftmost on ties, if at most ``GAP_MAX_MISMATCH`` (10 %) of
-    ``len(g)``. A gap found at ``s`` ends one part and starts the next:
+    ``len(g)``; shorter gaps need an exact match (a far or chance copy
+    must not split). A gap found at ``s`` ends one part and starts the next:
     the pieces between found gaps form the parts. With ``bp`` and ``rs``
     the left breakpoint and right start trimmed as in rule 6
     (:func:`junction_ends`), the first part's breakpoint is ``bp`` and
     each later part's is ``s + len(g)`` of the gap before it; each part's
     right anchor is ``s`` of the gap after it, the last part's ``rs``.
     TSD = ``reference[anchor : breakpoint]`` ("" when ``anchor >=
-    breakpoint``); if any anchor is more than ``MAX_TSD`` bp from its
-    breakpoint the call is not split. Each part keeps the call's
+    breakpoint``); if the part breakpoints do not strictly increase, or
+    any anchor is more than ``MAX_TSD`` bp from its breakpoint, the call
+    is not split. Each part keeps the call's
     placement, tier, filters and counts, takes the families of its
     pieces in order (runs merged), ``te_sequence = cons[first piece
     start : last piece end]``, ``insert_length`` that slice's length,
@@ -117,12 +123,18 @@ TE pieces is a reference copy):
     (inclusive) of the group's kept site is the same insertion. The one
     with more reads (``call.n_reads``) is kept; ties go to a placed site
     (``CONSENSUS`` or ``SINGLE_READ``) over ``UNPLACED``/``ONE_SIDED``,
-    then to the smaller ``site_id`` (string order). The other gets
-    ``FilterReason.DUPLICATE`` added to its call's filters and the kept
-    one is compared on. Parts of one split call (the same non-empty
-    ``split_from``, rule 13) are separate insertions: a part is never
-    marked against another part of its call, and the later part becomes
-    the kept site. Sites that are not PASS are never touched. Order and
+    then to the smaller ``site_id`` (string order). A group keeps a list
+    of kept sites; each site is compared with the nearest kept site
+    within ``merge_window`` bp (inclusive; ties: smaller ``site_id``)
+    that does not stand for its own split call. The loser gets
+    ``FilterReason.DUPLICATE`` added to its call's filters; the winner
+    takes the loser's place in the list. Parts of one split call (the
+    same non-empty ``split_from``, rule 13) are separate insertions: a
+    kept site stands for the split calls of every part it kept or beat,
+    and a part is never compared with a kept site that stands for its own
+    call, so a site that beats one part never removes that part's
+    siblings. Parts of one call may therefore end with different
+    filters. Sites that are not PASS are never touched. Order and
     ``site_id`` stay; marked sites are counted as ``duplicate``.
 
 Clip-only calls (reads that end inside the TE; the insert is never seen
@@ -144,21 +156,29 @@ whole):
     len)``, right ``[0, len - FLANK)``); the left end is trimmed back to the
     smallest hit ``query_start`` (:func:`trim_left_end`), the right start
     forward to the largest ``query_end`` (:func:`trim_right_start`). A
-    side's family is the first of its hits' families in query order.
+    side's family is that of the TE next to its junction
+    (:func:`clip_side_family`): the first family in query order on the
+    left, the last on the right.
 18. Sites: both sides aligned -> breakpoint = trimmed left end (clamped at
     0), TSD from the trimmed right start as in rule 6 (more than
     ``MAX_TSD`` apart: ``UNPLACED``, ``junction_inconsistent``); placement
-    ``CONSENSUS``, ``te_sequence`` "" and ``insert_length`` 0,
-    ``consensus_length`` the two consensus lengths summed. One side
+    ``CONSENSUS``, ``te_sequence`` "" and ``insert_length`` 0 (the insert
+    is never seen whole). ``consensus_length`` is the left consensus's
+    length when the left side aligned, else the right's. One side
     aligned -> ``ONE_SIDED`` with an empty TSD; the breakpoint is that
     side's junction: the trimmed left end, or the trimmed right start (the
     first base of the right flank, i.e. the TSD start, not the insertion
-    point); ``consensus_length`` that side's length. Families: the one
+    point). Families: the one
     family the aligned sides' hits give; if the two sides disagree, the
     call family (none for ``NO_HIT``), counted as ``clip_family_mismatch``;
     without hits, the call family, counted as ``te_unannotated``. No side
     aligned -> ``UNPLACED`` (``junction_unaligned`` when a side had a
     consensus).
+
+Consensus runs in :func:`consensuses`: in this process for one thread,
+else in a pool of ``threads`` worker processes; the sites do not depend on
+``threads``, but peak memory grows with it (each spoa/abPOA worker holds its
+own alignment matrices).
 """
 
 from __future__ import annotations
@@ -168,7 +188,9 @@ import re
 import shutil
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
+from itertools import repeat
 from pathlib import Path
 
 import pysam
@@ -191,6 +213,7 @@ REF_PAD = 500  # extra reference fetched beyond WINDOW for TSDs
 PIECE_JOIN = 10  # same-family TE hits this close (or overlapping) are one piece
 MIN_GAP = 10  # smallest uncovered gap between TE pieces that may split
 GAP_MAX_MISMATCH = 0.10  # largest mismatch fraction of an inexact gap match
+GAP_HAMMING_MIN = 20  # shorter gaps must match the reference exactly
 CLIP_TAKE = 300  # clipped bases kept next to the junction in a clip segment
 MIN_CLIP = 100  # fewest clipped bases for a clip segment
 JUNCTION_MINIMAP2_ARGS = ("-c", "-x", "map-ont", "--secondary=no")
@@ -552,6 +575,24 @@ def breakpoint_and_tsd(
         ValueError: If a non-empty TSD reaches outside ``ref``.
     """
     bp, right_start = junction_ends(left, right, cons_len, te)
+    return bounded_tsd(bp, right_start, ref, ref_offset)
+
+
+def bounded_tsd(
+    bp: int, right_start: int, ref: str, ref_offset: int
+) -> tuple[int, str] | None:
+    """Breakpoint and TSD from trimmed junction ends (rule 6's bound).
+
+    Args:
+        bp: Trimmed breakpoint.
+        right_start: Trimmed right start.
+        ref: Reference sequence from ``ref_offset``.
+        ref_offset: Reference position of ``ref[0]``.
+
+    Returns:
+        ``(bp, tsd)``; None when ``right_start`` is more than ``MAX_TSD``
+        bp from ``bp``.
+    """
     if abs(right_start - bp) > MAX_TSD:
         return None
     return bp, _tsd(ref, ref_offset, right_start, bp)
@@ -616,31 +657,35 @@ def te_pieces(hits: Sequence[TeHit]) -> list[TePiece]:
     return out
 
 
-def locate_gap(gap: str, ref: str, ref_offset: int, position: int) -> int | None:
-    """Find a consensus gap in the reference near the call (rule 13).
+def locate_gap(gap: str, ref: str, ref_offset: int, anchor: int) -> int | None:
+    """Find a consensus gap in the reference next to a breakpoint (rule 13).
 
     Args:
         gap: Consensus bases between two TE pieces.
         ref: Reference sequence from ``ref_offset``.
         ref_offset: Reference position of ``ref[0]``.
-        position: Call position; the search covers reference positions
-            ``[position - WINDOW, position + WINDOW)`` (within ``ref``).
+        anchor: Breakpoint of the part the gap ends; a match must start
+            within ``MAX_TSD`` bp of it, i.e. lie in reference positions
+            ``[anchor - MAX_TSD, anchor + MAX_TSD + len(gap))`` (within
+            ``ref``).
 
     Returns:
         Reference start of the leftmost exact match (case-insensitive);
-        else of the match with the fewest mismatches at the same length,
-        leftmost on ties, if at most ``GAP_MAX_MISMATCH`` of ``len(gap)``;
-        else None.
+        else, for a gap of at least ``GAP_HAMMING_MIN`` bp, of the match
+        with the fewest mismatches at the same length, leftmost on ties, if
+        at most ``GAP_MAX_MISMATCH`` of ``len(gap)``; else None.
     """
-    lo = max(0, position - WINDOW - ref_offset)
-    hi = min(len(ref), position + WINDOW - ref_offset)
     n = len(gap)
+    lo = max(0, anchor - MAX_TSD - ref_offset)
+    hi = min(len(ref), anchor + MAX_TSD + n - ref_offset)
     if n == 0 or hi - lo < n:
         return None
     win, g = ref[lo:hi].upper(), gap.upper()
     i = win.find(g)
     if i >= 0:
         return ref_offset + lo + i
+    if n < GAP_HAMMING_MIN:
+        return None
     limit = int(GAP_MAX_MISMATCH * n + 1e-9)
     best, best_i = limit + 1, -1
     for i in range(len(win) - n + 1):
@@ -670,7 +715,6 @@ def split_composite(
     right_start: int,
     ref: str,
     ref_offset: int,
-    position: int,
 ) -> list[Part] | None:
     """Split a consensus holding adjacent insertions (rule 13).
 
@@ -681,26 +725,30 @@ def split_composite(
         right_start: Trimmed right start of the right junction.
         ref: Reference sequence from ``ref_offset``.
         ref_offset: Reference position of ``ref[0]``.
-        position: Call position (centre of the gap search).
 
     Returns:
-        One part per insertion, in order; None when no gap qualifies or a
-        part's TSD bound fails.
+        One part per insertion, in order; None when no gap is found, the
+        part breakpoints do not strictly increase, or a part's TSD bound
+        fails.
     """
     anchors: list[tuple[int, int]] = []  # (gap reference start, gap length)
     groups: list[list[TePiece]] = [[pieces[0]]] if pieces else []
+    prev = bp
     for p1, p2 in zip(pieces, pieces[1:]):
         gap = cons[p1.end : p2.start] if p2.start - p1.end >= MIN_GAP else ""
-        s = locate_gap(gap, ref, ref_offset, position) if gap else None
+        s = locate_gap(gap, ref, ref_offset, prev) if gap else None
         if s is None:
             groups[-1].append(p2)
         else:
             anchors.append((s, len(gap)))
             groups.append([p2])
+            prev = s + len(gap)
     if not anchors:
         return None
     lefts = [bp] + [s + n for s, n in anchors]
     rights = [s for s, _ in anchors] + [right_start]
+    if any(b2 <= b1 for b1, b2 in zip(lefts, lefts[1:])):
+        return None
     if any(abs(r - b) > MAX_TSD for b, r in zip(lefts, rights)):
         return None
     return [
@@ -786,21 +834,27 @@ def dedup_sites(sites: Sequence[Site], merge_window: int) -> list[Site]:
 
     order = sorted((i for i, s in enumerate(sites) if s.call.passed),
                    key=lambda i: (sites[i].breakpoint, sites[i].site_id))  # fmt: skip
-    kept: dict[tuple[str, str, str], int] = {}
+    # Per key, the kept sites: [site index, split calls it stands for].
+    kept: dict[tuple[str, str, str], list[list]] = {}
     dropped: set[int] = set()
     for i in order:
         s = sites[i]
-        key = (*s.call.locus.key, family(s))
-        k = kept.get(key)
-        if k is None or s.breakpoint - sites[k].breakpoint > merge_window:
-            kept[key] = i
-        elif s.split_from and s.split_from == sites[k].split_from:
-            kept[key] = i  # another part of the same split call: never a duplicate
-        elif rank(s) < rank(sites[k]):
-            dropped.add(k)
-            kept[key] = i
+        group = kept.setdefault((*s.call.locus.key, family(s)), [])
+        near = [e for e in group
+                if s.breakpoint - sites[e[0]].breakpoint <= merge_window
+                and not (s.split_from and s.split_from in e[1])]  # fmt: skip
+        mine = {s.split_from} if s.split_from else set()
+        if not near:
+            group.append([i, mine])
+            continue
+        k = min(near, key=lambda e: (s.breakpoint - sites[e[0]].breakpoint,
+                                     sites[e[0]].site_id))  # fmt: skip
+        if rank(s) < rank(sites[k[0]]):
+            dropped.add(k[0])
+            k[0] = i
         else:
             dropped.add(i)
+        k[1] |= mine
     out = list(sites)
     for i in dropped:
         call = out[i].call
@@ -849,7 +903,7 @@ def _placed(call: Call, placement: Placement, seq: str, geo: tuple[int, str],
         counts["nested"] += 1
     return Site(
         site_id="", call=call, breakpoint=bp, tsd=tsd, placement=placement,
-        consensus_length=len(seq), insert_length=max(0, len(seq) - 2 * FLANK),
+        consensus_length=len(seq), insert_length=span[1] - span[0] if span else 0,
         families=families, split_from="",
         te_sequence=seq[span[0] : span[1]] if span else "",
     )  # fmt: skip
@@ -869,9 +923,26 @@ def _part_site(call: Call, placement: Placement, seq: str, part: Part,
     )  # fmt: skip
 
 
-def _side_family(hits: Sequence[TeHit]) -> str | None:
+def clip_side_family(hits: Sequence[TeHit], side: str) -> str | None:
+    """Family of one clip side: the TE next to its junction (rule 17).
+
+    Args:
+        hits: Clip-part hits of the side's consensus (:func:`clip_te_hits`;
+            ``NO_HIT`` rows are ignored).
+        side: ``"left"`` (first family in query order) or ``"right"``
+            (last).
+
+    Returns:
+        The family, or None without real hits.
+
+    Raises:
+        ValueError: If ``side`` is not ``"left"`` or ``"right"``.
+    """
+    _check_side(side)
     fams = families_in_order(hits)
-    return fams[0] if fams else None
+    if not fams:
+        return None
+    return fams[0] if side == "left" else fams[-1]
 
 
 def _clip_site(call: Call, sides: Mapping[str, str],
@@ -889,7 +960,7 @@ def _clip_site(call: Call, sides: Mapping[str, str],
             continue
         hits = clip_te_hits(te_hits.get(f"{cid}|S{tag}", []), len(cons), side)
         ends[side] = clip_junction_end(hit, len(cons), hits, side)
-        fams[side] = _side_family(hits)
+        fams[side] = clip_side_family(hits, side)
     if not ends:
         if sides:
             counts["junction_unaligned"] += 1
@@ -901,27 +972,49 @@ def _clip_site(call: Call, sides: Mapping[str, str],
     else:
         families = call_fams
         counts["te_unannotated" if not found else "clip_family_mismatch"] += 1
+    cons_len = len(sides["left"] if "left" in ends else sides["right"])
     if len(ends) == 1:
         (side,) = ends
         return Site(site_id="", call=call, breakpoint=max(0, ends[side]), tsd="",
-                    placement=Placement.ONE_SIDED,
-                    consensus_length=len(sides[side]), insert_length=0,
-                    families=families, split_from="", te_sequence="")  # fmt: skip
-    bp, rs = max(0, ends["left"]), ends["right"]
-    if abs(rs - bp) > MAX_TSD:
-        counts["junction_inconsistent"] += 1
-        return _unplaced(call)
+                    placement=Placement.ONE_SIDED, consensus_length=cons_len,
+                    insert_length=0, families=families, split_from="",
+                    te_sequence="")  # fmt: skip
     assert fasta is not None
     offset = max(0, pos - WINDOW - REF_PAD)
     ref = fasta.fetch(chrom, offset, pos + WINDOW + REF_PAD)
-    tsd = _tsd(ref, offset, rs, bp)
+    geo = bounded_tsd(max(0, ends["left"]), ends["right"], ref, offset)
+    if geo is None:
+        counts["junction_inconsistent"] += 1
+        return _unplaced(call)
+    bp, tsd = geo
     if "N" in tsd:
         counts["tsd_ambiguous"] += 1
     return Site(site_id="", call=call, breakpoint=bp, tsd=tsd,
-                placement=Placement.CONSENSUS,
-                consensus_length=len(sides["left"]) + len(sides["right"]),
+                placement=Placement.CONSENSUS, consensus_length=cons_len,
                 insert_length=0, families=families, split_from="",
                 te_sequence="")  # fmt: skip
+
+
+def consensuses(
+    groups: Sequence[Sequence[str]], engine: str, threads: int
+) -> list[str]:
+    """Build one consensus per group of segments, in input order.
+
+    Args:
+        groups: Segment lists (each non-empty).
+        engine: Resolved consensus engine.
+        threads: Worker processes; with 1, or at most one group, everything
+            runs in this process. Each worker holds its own POA matrices,
+            so peak memory grows with ``threads``.
+
+    Returns:
+        ``[consensus(g, engine) for g in groups]``; the result does not
+        depend on ``threads``.
+    """
+    if threads <= 1 or len(groups) <= 1:
+        return [consensus(g, engine) for g in groups]
+    with ProcessPoolExecutor(max_workers=min(threads, len(groups))) as pool:
+        return list(pool.map(consensus, groups, repeat(engine)))
 
 
 def place_calls(
@@ -951,7 +1044,8 @@ def place_calls(
         genome: Genome FASTA (indexed, or indexable by pysam).
         te_library: TE library FASTA.
         engine: Resolved consensus engine (``"abpoa"`` or ``"spoa"``).
-        threads: minimap2 threads; at least 1.
+        threads: minimap2 threads and consensus worker processes
+            (:func:`consensuses`); at least 1.
         workdir: Existing directory for the temporary files.
         merge_window: Duplicate window (rule 14); the caller passes the
             read type's cluster window unless told otherwise.
@@ -994,6 +1088,7 @@ def place_calls(
     kinds: dict[str, Placement] = {}
     cons: dict[str, str] = {}
     clip_cons: dict[str, dict[str, str]] = {}
+    tasks: list[tuple[tuple[str, str | None], list[str]]] = []
     for call in calls:
         if not call.call_id or any(ch.isspace() for ch in call.call_id):
             raise ValueError(
@@ -1010,20 +1105,24 @@ def place_calls(
                 raise ValueError(f"call {call.call_id!r}: signature {sid!r} missing")
             sigs.append(signatures[sid])
         if call.tier is CallTier.CLIP_ONLY:
-            sides = {}
+            clip_cons[call.call_id] = {}
             for side in _SIDES:
                 segs = clip_segments(sigs, side)
                 if segs:
-                    sides[side] = consensus(segs, engine)
-            clip_cons[call.call_id] = sides
+                    tasks.append(((call.call_id, side), segs))
             continue
         segs = spanning_segments(sigs)
-        if len(segs) >= 2:
-            kinds[call.call_id] = Placement.CONSENSUS
-            cons[call.call_id] = consensus(segs, engine)
-        elif segs:
-            kinds[call.call_id] = Placement.SINGLE_READ
-            cons[call.call_id] = consensus(segs, engine)
+        if segs:
+            kinds[call.call_id] = (Placement.CONSENSUS if len(segs) >= 2
+                                   else Placement.SINGLE_READ)  # fmt: skip
+            tasks.append(((call.call_id, None), segs))
+    for (cid, side), seq in zip((k for k, _ in tasks),
+                                consensuses([t for _, t in tasks], engine, threads)):  # fmt: skip
+        if side is None:
+            cons[cid] = seq
+        else:
+            clip_cons[cid][side] = seq
+    del tasks
 
     junctions: dict[str, list[JunctionHit]] = {}
     te_hits: dict[str, list[TeHit]] = {}
@@ -1093,8 +1192,8 @@ def place_calls(
                     span = te_span(hits, len(seq))
                     bp, rs = junction_ends(left, right, len(seq), span)
                     parts = split_composite(te_pieces(hits), seq, bp, rs, ref,
-                                            offset, pos)  # fmt: skip
-                    geo = breakpoint_and_tsd(left, right, len(seq), span, ref, offset)
+                                            offset)  # fmt: skip
+                    geo = bounded_tsd(bp, rs, ref, offset)
                     if parts is not None:
                         counts["composite_split"] += 1
                         placed = [_part_site(call, kind, seq, part, counts)

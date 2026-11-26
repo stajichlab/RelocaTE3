@@ -22,7 +22,9 @@ Each stage reads the previous stage's file and writes one file into
   the resolved consensus engine in the schema line) and
   ``<sample>.te_insertions.fa`` (the TE sequence of every site that has
   one). The three tables must share read type and reference id; both
-  outputs are checked for before any work.
+  outputs and their ``.partial`` files are checked for before any work.
+  The FASTA is written first and the table last (it marks completion); a
+  failed table write removes the FASTA.
 
 The table outputs keep their input's read type and reference id.
 
@@ -454,7 +456,8 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
         sig_path = _require_file(Path(args.signatures), "signatures file")
         genome = _require_file(Path(args.genome), "genome FASTA")
         library = _require_file(Path(args.te_library), "TE library FASTA")
-        _refuse_existing(out, fasta, Path(f"{fasta}.partial"))
+        _refuse_existing(out, fasta, Path(f"{out}.partial"),
+                         Path(f"{fasta}.partial"))  # fmt: skip
         call_meta, calls = read_calls(call_path)
         clu_meta, clusters = read_clusters(clu_path)
         sig_meta, signatures = read_signatures(sig_path)
@@ -476,16 +479,15 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
             engine=engine, threads=args.threads, workdir=outdir,
             merge_window=window, stats=stats,
         )  # fmt: skip
-        partial = Path(f"{fasta}.partial")
-        n_fasta = write_insert_fasta(partial, sites)
+        # The FASTA first, the table last: the table marks completion.
+        n_fasta = write_insert_fasta(fasta, sites)
         try:
             counts.records_out = write_sites(
                 out, sites, read_type=read_type,
                 reference_id=call_meta["reference_id"], consensus_engine=engine,
             )  # fmt: skip
-            partial.replace(fasta)
         except BaseException:
-            partial.unlink(missing_ok=True)
+            fasta.unlink(missing_ok=True)
             raise
     by_placement = Counter((str(s.placement), "PASS" if s.call.passed else "filtered")
                            for s in sites)  # fmt: skip
@@ -636,7 +638,9 @@ def _menu_lr_place(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                         "same-family sites of one insertion (default: the "
                         "read type's cluster window)")  # fmt: skip
     parser.add_argument("--threads", type=int, default=1,
-                        help="Threads for minimap2")  # fmt: skip
+                        help="Threads for minimap2 and consensus worker "
+                        "processes; peak memory scales with --threads (each "
+                        "spoa/abPOA worker holds its own matrices)")  # fmt: skip
     parser.set_defaults(func=cmd_lr_place)
     return parser
 

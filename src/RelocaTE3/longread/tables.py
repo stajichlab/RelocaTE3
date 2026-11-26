@@ -14,6 +14,19 @@ a ``.`` row for a signature with no hit) and ``lr-calls`` (insertion calls;
 (placed insertions: the call columns, then breakpoint, TSD and placement;
 metadata ``consensus_engine``).
 
+``lr-sites`` columns after the call's: ``breakpoint`` (0-based insertion
+point; TSD = reference[breakpoint - tsd_length : breakpoint]; for a
+right-only ``one_sided`` site it is the start of the right flank, i.e. the
+TSD start, not the insertion point; for ``unplaced`` the call position),
+``tsd``, ``tsd_length``, ``placement``, ``consensus_length`` (length of
+the consensus used; for a clip-only site the left side's, else the
+right's), ``insert_length`` (length of the TE span in the consensus, 0
+without one; for a split part its own span; 0 for clip-only and
+``unplaced`` sites), ``families`` and ``split_from`` (the call a
+composite insert was split from). The ``filter`` column is the call's
+filters plus ``DUPLICATE`` from lr-place, so parts of one split call may
+carry different filters.
+
 Writes go to ``<path>.partial`` and are renamed on success; on any error the
 partial file is removed. An existing ``<path>`` is never overwritten.
 Fields are joined with tabs; a field must not be None or contain a tab or

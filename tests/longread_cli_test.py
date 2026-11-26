@@ -723,7 +723,15 @@ def test_lr_place_on_hand_written_tables(
     assert "sites by placement: unplaced PASS 1" in caplog.text
 
 
-@pytest.mark.parametrize("existing", ["S.sites.tsv.gz", "S.te_insertions.fa"])
+@pytest.mark.parametrize(
+    "existing",
+    [
+        "S.sites.tsv.gz",
+        "S.te_insertions.fa",
+        "S.sites.tsv.gz.partial",
+        "S.te_insertions.fa.partial",
+    ],
+)
 def test_lr_place_refuses_existing_output(tmp_path: Path, existing: str) -> None:
     out = tmp_path / "o"
     out.mkdir()
@@ -733,6 +741,33 @@ def test_lr_place_refuses_existing_output(tmp_path: Path, existing: str) -> None
     assert (out / existing).read_bytes() == b"old"
     assert sorted(p.name for p in out.iterdir()) == sorted([existing, "timing.tsv"])
     assert _timing(out)[0]["status"] == "FileExistsError"
+
+
+def test_lr_place_table_failure_removes_fasta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The FASTA is written first, the table last (it marks completion); a
+    # failed table write leaves neither.
+    seen: list[bool] = []
+
+    def boom(path, sites, **kw):
+        seen.append((out / "S.te_insertions.fa").exists())
+        raise RuntimeError("table boom")
+
+    out = tmp_path / "o"
+    monkeypatch.setattr(lr_cli, "write_sites", boom)
+    assert main(["lr-place", "--sample", "S", "-o", str(out),
+                 *_place_tables(tmp_path)]) == 1  # fmt: skip
+    assert seen == [True]
+    assert sorted(p.name for p in out.iterdir()) == ["timing.tsv"]
+
+
+def test_lr_place_threads_help_mentions_memory(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["lr-place", "--help"]) == 0
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "memory scales with --threads" in flat
 
 
 @pytest.mark.parametrize("bad", [{"calls_ref": "other"},
