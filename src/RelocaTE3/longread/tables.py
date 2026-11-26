@@ -2,7 +2,8 @@
 
 Each file is gzip text. Line 1 is the schema line, tab-separated:
 ``#relocate3:<schema>``, ``v<version>``, then ``key=value`` metadata
-(``read_type``, ``reference_id``, then any schema-specific keys). Line 2 is the column header; rows follow.
+(``read_type``, ``reference_id``, then any schema-specific keys). Line 2 is
+the column header; rows follow.
 A stage refuses a file of the wrong schema or version, or with a changed
 header, so stages cannot silently read each other's output.
 

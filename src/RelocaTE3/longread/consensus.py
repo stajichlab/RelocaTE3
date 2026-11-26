@@ -4,8 +4,11 @@ Two engines are wrapped. abPOA (``pyabpoa``) is preferred; spoa (``pyspoa``,
 imported as ``spoa``) is the fallback. The bioconda pyabpoa build is compiled
 for AVX2 and kills the process with SIGILL ("Illegal instruction"), which
 Python cannot catch, on CPUs without it. So pyabpoa is first imported in a
-child process (:func:`abpoa_available`) and only imported here once that
-child succeeds. ``auto`` picks abPOA when it runs and spoa otherwise.
+child process (:func:`abpoa_unavailable_reason`) and only imported here once that
+child succeeds. ``auto`` picks abPOA when it runs and spoa otherwise; the
+probe's reason (SIGILL -> AVX2, else the last stderr line) is logged or
+raised. spoa runs global alignment (``algorithm=1``, Needleman-Wunsch) without
+building an MSA: segments share both flanks, so they align end to end.
 """
 
 from __future__ import annotations
@@ -24,18 +27,22 @@ _PROBE = "import pyabpoa as p; p.msa_aligner()"
 _PROBE_TIMEOUT = 60
 
 
+_SIGILL = -4
+
+
 @functools.cache
-def abpoa_available() -> bool:
-    """Report whether pyabpoa imports and builds an aligner in a child process.
+def abpoa_unavailable_reason() -> str | None:
+    """Probe pyabpoa in a child process and say why it cannot run, if so.
 
     The bioconda build needs AVX2 and kills the process with SIGILL on older
     CPUs, so it is never imported in this process before this check passes.
-    The result is cached for the process (``abpoa_available.cache_clear()``
-    resets it).
+    The result is cached for the process
+    (``abpoa_unavailable_reason.cache_clear()`` resets it).
 
     Returns:
-        True when the child exits 0; False on a non-zero exit (including
-        death by signal), a timeout, or failure to start the child.
+        None when the child exits 0. Otherwise a short reason: SIGILL names
+        AVX2; another failure gives the child's last stderr line (or its
+        exit status); a timeout or failure to start says so.
     """
     try:
         result = subprocess.run(
@@ -43,17 +50,27 @@ def abpoa_available() -> bool:
             capture_output=True,
             timeout=_PROBE_TIMEOUT,
         )
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        logger.debug("pyabpoa probe failed to run: %s", exc)
-        return False
-    if result.returncode != 0:
-        logger.debug(
-            "pyabpoa probe exited %d: %s",
-            result.returncode,
-            result.stderr.decode(errors="replace").strip(),
-        )
-        return False
-    return True
+    except subprocess.TimeoutExpired:
+        return f"the pyabpoa probe timed out after {_PROBE_TIMEOUT} s"
+    except OSError as exc:
+        return f"the pyabpoa probe failed to start: {exc}"
+    if result.returncode == 0:
+        return None
+    stderr = result.stderr.decode(errors="replace").strip()
+    logger.debug("pyabpoa probe exited %d: %s", result.returncode, stderr)
+    if result.returncode == _SIGILL:
+        return "it died with SIGILL (the bioconda build needs a CPU with AVX2)"
+    lines = stderr.splitlines()
+    return lines[-1].strip() if lines else f"the probe exited {result.returncode}"
+
+
+def abpoa_available() -> bool:
+    """Report whether pyabpoa runs here (see :func:`abpoa_unavailable_reason`).
+
+    Returns:
+        True when the cached probe found no reason against it.
+    """
+    return abpoa_unavailable_reason() is None
 
 
 def resolve_engine(name: str) -> str:
@@ -64,7 +81,8 @@ def resolve_engine(name: str) -> str:
 
     Returns:
         ``"abpoa"`` or ``"spoa"``. ``auto`` gives ``abpoa`` when
-        :func:`abpoa_available`, else ``spoa`` with a warning.
+        :func:`abpoa_unavailable_reason` finds none, else ``spoa`` with a
+        warning naming the reason.
 
     Raises:
         ValueError: ``name`` is not in :data:`ENGINES`.
@@ -76,18 +94,15 @@ def resolve_engine(name: str) -> str:
         )
     if name == "spoa":
         return "spoa"
-    if abpoa_available():
+    reason = abpoa_unavailable_reason()
+    if reason is None:
         return "abpoa"
     if name == "auto":
-        logger.warning(
-            "abPOA (pyabpoa) cannot run here (the bioconda build needs a CPU "
-            "with AVX2); using spoa for consensus"
-        )
+        logger.warning("abPOA (pyabpoa) cannot run here (%s); using spoa for "
+                       "consensus", reason)  # fmt: skip
         return "spoa"
-    raise RuntimeError(
-        "abPOA (pyabpoa) cannot run here: the bioconda build needs a CPU with "
-        "AVX2. Use --consensus-engine spoa (or auto)."
-    )
+    raise RuntimeError(f"abPOA (pyabpoa) cannot run here: {reason}. "
+                       "Use --consensus-engine spoa (or auto).")  # fmt: skip
 
 
 def consensus(seqs: Sequence[str], engine: str) -> str:
@@ -119,4 +134,4 @@ def consensus(seqs: Sequence[str], engine: str) -> str:
         return result.cons_seq[0].upper()
     import spoa
 
-    return spoa.poa(seqs)[0].upper()
+    return spoa.poa(list(seqs), algorithm=1, genmsa=False)[0].upper()

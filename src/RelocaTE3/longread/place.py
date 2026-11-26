@@ -11,54 +11,71 @@ platform; plans/2026-11-26-long-read-l4-plan.md):
    are kept, in ``read_id`` order. ``CLIP`` signatures never give segments.
 2. Consensus of the segments (one segment is used as is).
 3. Junction pieces (:func:`junction_pieces`): the first and last
-   ``flank + JUNCTION_INSERT`` bases of the consensus, each a flank plus
-   100 bp of insert, aligned to the genome.
+   ``flank + j`` bases of the consensus, each a flank plus ``j`` bases of
+   insert, with ``j = min(JUNCTION_INSERT, max(0, cons_len - 2 * flank))``
+   so a piece never reaches the far flank (an insert under 100 bp would
+   otherwise align the left piece through the right flank).
 4. Junction choice (:func:`pick_junction`): ``+`` strand hits on the call's
    sequence whose junction end lies within ``WINDOW`` bp (inclusive) of the
    call position: ``t_end`` for the left piece, ``t_start`` for the right.
    Left: smallest ``q_start``, then largest ``q_end``; right: largest
    ``q_end``, then smallest ``q_start`` (remaining ties: first given).
-5. Geometry (:func:`breakpoint_and_tsd`): the breakpoint is the left hit's
+   Hits with MAPQ > 0 are preferred; MAPQ 0 hits are used only when no
+   qualifying hit has MAPQ > 0.
+5. TE span (:func:`insert_hits`, :func:`te_span`): only TE-library hits of
+   the consensus that overlap the insert ``[flank, cons_len - flank)``
+   count (a library TE already in the reference next to the site lies in a
+   flank and must not); the span is ``(min query_start, max query_end)``
+   of those hits, clipped to the insert.
+6. Geometry (:func:`breakpoint_and_tsd`): the breakpoint is the left hit's
    ``t_end``; the right side starts at the right hit's ``t_start``.
    Alignments overshoot into the TE when its end bases match the flanking
-   reference, so both are trimmed to the TE span in the consensus
-   (:func:`te_span`, from TE-library hits of the consensus): if the left
-   hit's ``q_end`` is past the TE start, the breakpoint moves back by the
-   overshoot; if the right hit's start in consensus coordinates
-   (``cons_len - q_len + q_start``) is before the TE end, the right start
-   moves forward by the shortfall. Without a TE span nothing is trimmed.
-   TSD = reference[right_start:breakpoint], upper-cased, "" when
-   ``right_start >= breakpoint``. Trimming lifts exact breakpoints from 72 %
-   to 97 % and exact TSDs from 49 % to 94 % on the panel.
+   reference, so both are trimmed to the TE span: if the TE start lies in
+   the left hit's query range (``q_start <= tqs < q_end``), the breakpoint
+   moves back by ``q_end - tqs``; if the TE end lies in the right hit's
+   range in consensus coordinates (``rq0 < tqe <= rq1``, ``rq = cons_len -
+   q_len + q``), the right start moves forward by ``tqe - rq0``. Without a
+   TE span nothing is trimmed. The breakpoint is clamped at 0. If the
+   right start is more than ``MAX_TSD`` bp before or after the breakpoint
+   (an implausible TSD or a large target-site deletion) the junctions are
+   inconsistent and there is no placement. TSD =
+   reference[right_start:breakpoint], upper-cased with every non-ACGT base
+   written as ``N``; "" when ``right_start >= breakpoint``. Trimming lifts
+   exact breakpoints from 72 % to 97 % and exact TSDs from 49 % to 94 % on
+   the panel.
 
 Run (:func:`place_calls`):
 
-6. A call's signatures are the union of its clusters' ``signature_ids``.
+7. A call's signatures are the union of its clusters' ``signature_ids``.
    ``CLIP_ONLY`` calls are ``UNPLACED`` (clip placement comes later). Other
    calls: two or more segments give a ``CONSENSUS``, one a ``SINGLE_READ``
    (the segment itself), none ``UNPLACED``.
-7. One minimap2 run aligns every junction piece (``<call_id>|L``,
+8. One minimap2 run aligns every junction piece (``<call_id>|L``,
    ``<call_id>|R``) to the genome with :data:`JUNCTION_MINIMAP2_ARGS`; one
    run aligns every consensus (named by ``call_id``) to the TE library with
    the L3 flags (:func:`annotate.te_minimap2_command`).
-8. A call whose left or right piece has no qualifying hit (rule 4) is
+9. A call whose left or right piece has no qualifying hit (rule 4) is
    ``UNPLACED`` like a call without segments: the call position, empty TSD
-   and TE sequence, zero lengths. It is also counted as
-   ``junction_unaligned``.
-9. Placed sites: ``insert_length = max(0, cons_len - 2 * FLANK)``;
-   ``te_sequence`` is the consensus over the TE span ("" without one);
-   ``families`` are the TE-hit families in query order with consecutive
-   repeats merged (:func:`families_in_order`). Unplaced sites carry the
-   call family (none for ``NO_HIT``).
-10. Sites are ordered by ``(reference_id, sequence_id, breakpoint,
+   and TE sequence, zero lengths; it is counted as ``junction_unaligned``.
+   A call whose junctions are inconsistent (rule 6) is ``UNPLACED`` the
+   same way and counted as ``junction_inconsistent``.
+10. Placed sites: ``insert_length = max(0, cons_len - 2 * FLANK)``;
+    ``te_sequence`` is the consensus over the TE span; ``families`` are the
+    families of the insert hits (rule 5) in query order with consecutive
+    repeats merged (:func:`families_in_order`). A consensus with no insert
+    hit keeps the call family (none for ``NO_HIT``) and an empty
+    ``te_sequence`` and is counted as ``te_unannotated``; a TSD with an
+    ``N`` is counted as ``tsd_ambiguous``. Unplaced sites carry the call
+    family (none for ``NO_HIT``).
+11. Sites are ordered by ``(reference_id, sequence_id, breakpoint,
     call_id)``; ``site_id`` is ``{reference_id}:{sequence_id}:{breakpoint}``
     with ``.1``, ``.2`` ... on repeats in that order. ``split_from`` is "".
 """
 
 from __future__ import annotations
 
+import re
 import shutil
-import subprocess
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -66,7 +83,9 @@ from pathlib import Path
 
 import pysam
 
-from RelocaTE3.longread.annotate import _tail, parse_paf_line, te_minimap2_command
+from RelocaTE3.longread.annotate import (
+    parse_paf_line, run_minimap2, te_minimap2_command,
+)  # fmt: skip
 from RelocaTE3.longread.consensus import consensus
 from RelocaTE3.longread.model import (
     NO_HIT, Call, CallTier, Cluster, Placement, Signature, SignatureKind, Site,
@@ -77,6 +96,7 @@ FLANK = 200  # equals SignatureParams().flank
 JUNCTION_INSERT = 100
 MAX_READS = 20
 WINDOW = 1000  # a junction must align within this of the call position
+MAX_TSD = 50  # largest TSD, and largest target-site gap, accepted
 REF_PAD = 500  # extra reference fetched beyond WINDOW for TSDs
 JUNCTION_MINIMAP2_ARGS = ("-c", "-x", "map-ont", "--secondary=no")
 
@@ -120,18 +140,19 @@ def spanning_segments(
 def junction_pieces(
     cons: str, flank: int = FLANK, j: int = JUNCTION_INSERT
 ) -> tuple[str, str]:
-    """Split off the two junction pieces of a consensus.
+    """Split off the two junction pieces of a consensus (rule 3).
 
     Args:
         cons: Consensus ``flank + insert + flank``.
         flank: Flank length.
-        j: Insert bases kept in each piece.
+        j: Most insert bases kept in each piece; capped at the insert
+            length ``max(0, len(cons) - 2 * flank)``.
 
     Returns:
-        ``(cons[:flank + j], cons[-(flank + j):])``; they overlap when the
-        consensus is shorter than ``2 * (flank + j)``.
+        ``(cons[:flank + j], cons[-(flank + j):])`` with the capped ``j``;
+        they overlap when the insert is shorter than ``2 * j``.
     """
-    n = flank + j
+    n = flank + min(j, max(0, len(cons) - 2 * flank))
     return cons[:n], cons[-n:]
 
 
@@ -147,6 +168,7 @@ class JunctionHit:
         t_start: Aligned start on the genome sequence.
         t_end: Aligned end on the genome sequence.
         strand: ``"+"`` or ``"-"``.
+        mapq: Mapping quality.
     """
 
     seq_id: str
@@ -156,21 +178,48 @@ class JunctionHit:
     t_start: int
     t_end: int
     strand: str
+    mapq: int
 
 
-def te_span(hits: Sequence[TeHit]) -> tuple[int, int] | None:
-    """TE span of a consensus.
+def insert_hits(
+    hits: Sequence[TeHit], cons_len: int, flank: int = FLANK
+) -> list[TeHit]:
+    """TE hits of a consensus that overlap its insert (rule 5).
 
     Args:
         hits: TE-library hits of one consensus (``NO_HIT`` rows allowed).
+        cons_len: Consensus length.
+        flank: Flank length on each side.
 
     Returns:
-        ``(min query_start, max query_end)`` over real hits, or None.
+        Real hits overlapping ``[flank, cons_len - flank)``, in input order.
     """
-    real = [h for h in hits if h.family != NO_HIT]
+    lo, hi = flank, cons_len - flank
+    return [
+        h for h in hits
+        if h.family != NO_HIT and h.query_start < hi and h.query_end > lo
+    ]  # fmt: skip
+
+
+def te_span(
+    hits: Sequence[TeHit], cons_len: int, flank: int = FLANK
+) -> tuple[int, int] | None:
+    """TE span in a consensus, from hits overlapping the insert (rule 5).
+
+    Args:
+        hits: TE-library hits of one consensus (``NO_HIT`` rows allowed).
+        cons_len: Consensus length.
+        flank: Flank length on each side.
+
+    Returns:
+        ``(min query_start, max query_end)`` over :func:`insert_hits`,
+        clipped to ``[flank, cons_len - flank]``; None without such hits.
+    """
+    real = insert_hits(hits, cons_len, flank)
     if not real:
         return None
-    return min(h.query_start for h in real), max(h.query_end for h in real)
+    return (max(flank, min(h.query_start for h in real)),
+            min(cons_len - flank, max(h.query_end for h in real)))  # fmt: skip
 
 
 def breakpoint_and_tsd(
@@ -180,8 +229,8 @@ def breakpoint_and_tsd(
     te: tuple[int, int] | None,
     ref: str,
     ref_offset: int,
-) -> tuple[int, str]:
-    """Breakpoint and TSD from the two junction alignments (rule 5).
+) -> tuple[int, str] | None:
+    """Breakpoint and TSD from the two junction alignments (rule 6).
 
     Args:
         left: Chosen hit of the left piece.
@@ -193,7 +242,9 @@ def breakpoint_and_tsd(
         ref_offset: Reference position of ``ref[0]``.
 
     Returns:
-        ``(breakpoint, tsd)``; ``tsd`` upper-cased.
+        ``(breakpoint, tsd)`` with ``tsd`` upper-cased and non-ACGT bases
+        as ``N``; None when the right start is more than ``MAX_TSD`` bp
+        from the breakpoint.
 
     Raises:
         ValueError: If a non-empty TSD reaches outside ``ref``.
@@ -202,11 +253,15 @@ def breakpoint_and_tsd(
     right_start = right.t_start
     if te is not None:
         tqs, tqe = te
-        if left.q_end > tqs:
+        if left.q_start <= tqs < left.q_end:
             bp -= left.q_end - tqs
         rq0 = cons_len - right.q_len + right.q_start
-        if rq0 < tqe:
+        rq1 = cons_len - right.q_len + right.q_end
+        if rq0 < tqe <= rq1:
             right_start += tqe - rq0
+    bp = max(0, bp)
+    if abs(right_start - bp) > MAX_TSD:
+        return None
     if right_start >= bp:
         return bp, ""
     lo, hi = right_start - ref_offset, bp - ref_offset
@@ -215,13 +270,13 @@ def breakpoint_and_tsd(
             f"TSD {right_start}-{bp} is outside the reference window "
             f"{ref_offset}-{ref_offset + len(ref)}"
         )
-    return bp, ref[lo:hi].upper()
+    return bp, re.sub("[^ACGT]", "N", ref[lo:hi].upper())
 
 
 def pick_junction(
     hits: Sequence[JunctionHit], seq_id: str, position: int, side: str
 ) -> JunctionHit | None:
-    """Choose the alignment of one junction piece (rule 4).
+    """Choose the alignment of one junction piece (rule 4; MAPQ > 0 first).
 
     Args:
         hits: Alignments of the piece, in a deterministic order.
@@ -245,6 +300,7 @@ def pick_junction(
     ]  # fmt: skip
     if not ok:
         return None
+    ok = [h for h in ok if h.mapq > 0] or ok
     if left:
         return min(ok, key=lambda h: (h.q_start, -h.q_end))
     return min(ok, key=lambda h: (-h.q_end, h.q_start))
@@ -269,15 +325,6 @@ def families_in_order(hits: Sequence[TeHit]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _run_minimap2(cmd: list[str], out: Path, err: Path) -> None:
-    with out.open("wb") as fh, err.open("wb") as errfh:
-        rc = subprocess.run(cmd, stdout=fh, stderr=errfh).returncode
-    if rc != 0:
-        raise RuntimeError(
-            f"minimap2 failed (exit {rc}): {' '.join(cmd)}\n{_tail(err)}"
-        )
-
-
 def _junction_hits(paf: Path) -> dict[str, list[JunctionHit]]:
     by_name: dict[str, list[JunctionHit]] = {}
     with paf.open() as fh:
@@ -288,11 +335,11 @@ def _junction_hits(paf: Path) -> dict[str, list[JunctionHit]]:
             if len(f) < 12:
                 raise ValueError(f"malformed PAF line ({len(f)} fields): {line!r}")
             hit = JunctionHit(f[5], int(f[2]), int(f[3]), int(f[1]), int(f[7]),
-                              int(f[8]), f[4])  # fmt: skip
+                              int(f[8]), f[4], int(f[11]))  # fmt: skip
             by_name.setdefault(f[0], []).append(hit)
     for hits in by_name.values():
         hits.sort(key=lambda h: (h.seq_id, h.t_start, h.t_end, h.q_start, h.q_end,
-                                 h.strand))  # fmt: skip
+                                 h.strand, h.mapq))  # fmt: skip
     return by_name
 
 
@@ -301,6 +348,25 @@ def _unplaced(call: Call) -> Site:
     return Site(site_id="", call=call, breakpoint=call.locus.start, tsd="",
                 placement=Placement.UNPLACED, consensus_length=0, insert_length=0,
                 families=families, split_from="", te_sequence="")  # fmt: skip
+
+
+def _placed(call: Call, placement: Placement, seq: str, geo: tuple[int, str],
+            hits: Sequence[TeHit], span: tuple[int, int] | None,
+            counts: dict[str, int]) -> Site:  # fmt: skip
+    bp, tsd = geo
+    if hits:
+        families = families_in_order(hits)
+    else:
+        counts["te_unannotated"] += 1
+        families = (call.family,) if call.family != NO_HIT else ()
+    if "N" in tsd:
+        counts["tsd_ambiguous"] += 1
+    return Site(
+        site_id="", call=call, breakpoint=bp, tsd=tsd, placement=placement,
+        consensus_length=len(seq), insert_length=max(0, len(seq) - 2 * FLANK),
+        families=families, split_from="",
+        te_sequence=seq[span[0] : span[1]] if span else "",
+    )  # fmt: skip
 
 
 def place_calls(
@@ -315,7 +381,7 @@ def place_calls(
     workdir: Path,
     stats: dict[str, int] | None = None,
 ) -> list[Site]:
-    """Place every call at an exact breakpoint with its TSD (rules 6-10).
+    """Place every call at an exact breakpoint with its TSD (rules 7-11).
 
     Temporary files live in a hidden directory under ``workdir`` that is
     removed on success and on failure. minimap2 runs only when at least one
@@ -332,12 +398,13 @@ def place_calls(
         threads: minimap2 threads; at least 1.
         workdir: Existing directory for the temporary files.
         stats: If given, filled with ``calls``, ``consensus``,
-            ``single_read``, ``unplaced`` (these three sum to ``calls``) and
-            ``junction_unaligned`` (unplaced because a junction piece had no
-            qualifying hit).
+            ``single_read``, ``unplaced`` (these three sum to ``calls``),
+            ``junction_unaligned`` and ``junction_inconsistent`` (calls
+            with a consensus left unplaced, rule 9), ``te_unannotated`` and
+            ``tsd_ambiguous`` (placed sites, rule 10).
 
     Returns:
-        One site per call, ordered by rule 10.
+        One site per call, ordered by rule 11.
 
     Raises:
         FileNotFoundError: If ``genome`` or ``te_library`` is not a file or
@@ -401,11 +468,11 @@ def place_calls(
                     cfh.write(f">{cid}\n{seq}\n")
             err = tmpdir / "minimap2.err"
             jpaf = tmpdir / "junctions.paf"
-            _run_minimap2(["minimap2", *JUNCTION_MINIMAP2_ARGS, "-t", str(threads),
+            run_minimap2(["minimap2", *JUNCTION_MINIMAP2_ARGS, "-t", str(threads),
                            str(genome), str(jfa)], jpaf, err)  # fmt: skip
             junctions = _junction_hits(jpaf)
             tpaf = tmpdir / "te.paf"
-            _run_minimap2(te_minimap2_command(te_library, cfa, threads), tpaf, err)
+            run_minimap2(te_minimap2_command(te_library, cfa, threads), tpaf, err)
             read_of = {cid: cid for cid in cons}
             with tpaf.open() as fh:
                 for line in fh:
@@ -415,7 +482,8 @@ def place_calls(
                             te_hits.setdefault(hit.signature_id, []).append(hit)
 
     counts = {"calls": len(calls), "consensus": 0, "single_read": 0, "unplaced": 0,
-              "junction_unaligned": 0}  # fmt: skip
+              "junction_unaligned": 0, "junction_inconsistent": 0,
+              "te_unannotated": 0, "tsd_ambiguous": 0}  # fmt: skip
     sites: list[Site] = []
     fasta = pysam.FastaFile(str(genome)) if cons else None
     try:
@@ -434,17 +502,14 @@ def place_calls(
                     assert fasta is not None
                     offset = max(0, pos - WINDOW - REF_PAD)
                     ref = fasta.fetch(chrom, offset, pos + WINDOW + REF_PAD)
-                    hits = te_hits.get(call.call_id, [])
-                    span = te_span(hits)
-                    bp, tsd = breakpoint_and_tsd(left, right, len(seq), span, ref,
-                                                 offset)  # fmt: skip
-                    site = Site(
-                        site_id="", call=call, breakpoint=bp, tsd=tsd,
-                        placement=kinds[call.call_id], consensus_length=len(seq),
-                        insert_length=max(0, len(seq) - 2 * FLANK),
-                        families=families_in_order(hits), split_from="",
-                        te_sequence=seq[span[0] : span[1]] if span else "",
-                    )  # fmt: skip
+                    hits = insert_hits(te_hits.get(call.call_id, []), len(seq))
+                    span = te_span(hits, len(seq))
+                    geo = breakpoint_and_tsd(left, right, len(seq), span, ref, offset)
+                    if geo is None:
+                        counts["junction_inconsistent"] += 1
+                    else:
+                        site = _placed(call, kinds[call.call_id], seq, geo, hits,
+                                       span, counts)  # fmt: skip
             counts[str(site.placement)] += 1
             sites.append(site)
     finally:

@@ -16,7 +16,7 @@ import pytest
 
 from RelocaTE3.longread import consensus as consensus_mod
 from RelocaTE3.longread.consensus import (
-    ENGINES, abpoa_available, consensus, resolve_engine,
+    ENGINES, abpoa_available, abpoa_unavailable_reason, consensus, resolve_engine,
 )  # fmt: skip
 
 ABPOA_OK = abpoa_available()
@@ -27,9 +27,12 @@ needs_abpoa = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _fresh_probe_cache():
-    abpoa_available.cache_clear()
+    abpoa_unavailable_reason.cache_clear()
     yield
-    abpoa_available.cache_clear()
+    abpoa_unavailable_reason.cache_clear()
+
+
+AVX2_REASON = "it died with SIGILL (the bioconda build needs a CPU with AVX2)"
 
 
 def _noisy_copies(n: int = 3, length: int = 300, rate: float = 0.02, seed: int = 9):
@@ -89,13 +92,13 @@ def test_resolve_unknown_engine_is_an_error():
 
 def test_resolve_spoa_is_spoa(monkeypatch):
     monkeypatch.setattr(
-        consensus_mod, "abpoa_available", lambda: pytest.fail("must not probe")
+        consensus_mod, "abpoa_unavailable_reason", lambda: pytest.fail("must not probe")
     )
     assert resolve_engine("spoa") == "spoa"
 
 
 def test_resolve_auto_falls_back_to_spoa_with_warning(monkeypatch, caplog):
-    monkeypatch.setattr(consensus_mod, "abpoa_available", lambda: False)
+    monkeypatch.setattr(consensus_mod, "abpoa_unavailable_reason", lambda: AVX2_REASON)
     with caplog.at_level(logging.WARNING, logger=consensus_mod.__name__):
         assert resolve_engine("auto") == "spoa"
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -103,12 +106,12 @@ def test_resolve_auto_falls_back_to_spoa_with_warning(monkeypatch, caplog):
 
 
 def test_resolve_auto_prefers_abpoa(monkeypatch):
-    monkeypatch.setattr(consensus_mod, "abpoa_available", lambda: True)
+    monkeypatch.setattr(consensus_mod, "abpoa_unavailable_reason", lambda: None)
     assert resolve_engine("auto") == "abpoa"
 
 
 def test_resolve_abpoa_unavailable_is_an_error(monkeypatch):
-    monkeypatch.setattr(consensus_mod, "abpoa_available", lambda: False)
+    monkeypatch.setattr(consensus_mod, "abpoa_unavailable_reason", lambda: AVX2_REASON)
     with pytest.raises(RuntimeError) as err:
         resolve_engine("abpoa")
     assert "AVX2" in str(err.value)
@@ -159,3 +162,48 @@ def test_probe_does_not_import_pyabpoa_in_process(monkeypatch):
     monkeypatch.delitem(sys.modules, "pyabpoa", raising=False)
     abpoa_available()
     assert "pyabpoa" not in sys.modules
+
+
+def _fake_run(code: int, stderr: bytes):
+    return lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, b"", stderr)
+
+
+def test_probe_reason_sigill_names_avx2(monkeypatch):
+    monkeypatch.setattr(consensus_mod.subprocess, "run",
+                        _fake_run(-4, b"Illegal instruction"))  # fmt: skip
+    reason = abpoa_unavailable_reason()
+    assert "SIGILL" in reason and "AVX2" in reason
+    assert abpoa_available() is False
+
+
+def test_probe_reason_other_failure_is_last_stderr_line(monkeypatch):
+    err = (b"Traceback (most recent call last):\n  ...\n"
+           b"ModuleNotFoundError: No module named 'pyabpoa'\n")  # fmt: skip
+    monkeypatch.setattr(consensus_mod.subprocess, "run", _fake_run(1, err))
+    assert (
+        abpoa_unavailable_reason() == "ModuleNotFoundError: No module named 'pyabpoa'"
+    )
+    with pytest.raises(RuntimeError) as exc:
+        resolve_engine("abpoa")
+    assert "No module named 'pyabpoa'" in str(exc.value)
+    assert "AVX2" not in str(exc.value)
+    assert "--consensus-engine spoa" in str(exc.value)
+
+
+def test_probe_reason_none_when_ok(monkeypatch):
+    monkeypatch.setattr(consensus_mod.subprocess, "run", _fake_run(0, b""))
+    assert abpoa_unavailable_reason() is None
+
+
+def test_spoa_runs_global_without_msa(monkeypatch):
+    import spoa
+
+    seen = {}
+
+    def fake_poa(seqs, **kwargs):
+        seen.update(kwargs, seqs=list(seqs))
+        return ("acgt", [])
+
+    monkeypatch.setattr(spoa, "poa", fake_poa)
+    assert consensus(["ACGT", "ACGA"], "spoa") == "ACGT"
+    assert seen == {"seqs": ["ACGT", "ACGA"], "algorithm": 1, "genmsa": False}

@@ -16,14 +16,15 @@ from pathlib import Path
 import pysam
 import pytest
 
+import RelocaTE3.longread.place as place_mod
 from RelocaTE3.longread.model import (
     NO_HIT, Call, CallTier, ClipSide, Cluster, Locus, Placement, Signature,
     SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
-    FLANK, JUNCTION_INSERT, MAX_READS, WINDOW, JunctionHit, breakpoint_and_tsd,
-    families_in_order, junction_pieces, pick_junction, place_calls,
-    spanning_segments, te_span,
+    FLANK, JUNCTION_INSERT, MAX_READS, MAX_TSD, WINDOW, JunctionHit,
+    breakpoint_and_tsd, families_in_order, insert_hits, junction_pieces,
+    pick_junction, place_calls, spanning_segments, te_span,
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams
 
@@ -48,12 +49,13 @@ def _window(ref: str) -> str:
 
 def _left(q_end: int, t_end: int) -> JunctionHit:
     """Left piece (300 bp) aligned from its start to ``q_end``."""
-    return JunctionHit("c|L", 0, q_end, 300, t_end - q_end, t_end, "+")
+    return JunctionHit("Chr3", 0, q_end, 300, t_end - q_end, t_end, "+", 60)
 
 
 def _right(q_start: int, t_start: int) -> JunctionHit:
     """Right piece (300 bp) aligned from ``q_start`` to its end."""
-    return JunctionHit("c|R", q_start, 300, 300, t_start, t_start + 300 - q_start, "+")
+    return JunctionHit("Chr3", q_start, 300, 300, t_start, t_start + 300 - q_start,
+                       "+", 60)  # fmt: skip
 
 
 def test_constants() -> None:
@@ -67,6 +69,24 @@ def test_junction_pieces() -> None:
     cons = "A" * 300 + "C" * 50 + "G" * 300
     assert junction_pieces(cons) == ("A" * 300, "G" * 300)
     assert junction_pieces("ACGTACGT", flank=2, j=1) == ("ACG", "CGT")
+
+
+def test_junction_pieces_cap_insert_part_at_insert_length() -> None:
+    # A 40 bp insert: each piece is the flank plus the 40 insert bases, so
+    # the left piece never reaches the right flank.
+    cons = "A" * 200 + "C" * 40 + "G" * 200
+    assert junction_pieces(cons) == ("A" * 200 + "C" * 40, "C" * 40 + "G" * 200)
+    # Shorter than two flanks: no insert bases at all.
+    assert junction_pieces("A" * 300) == ("A" * 200, "A" * 200)
+
+
+def test_junction_pieces_overlap_when_insert_under_200() -> None:
+    # A 150 bp insert (consensus 550 < 600): both pieces hold 100 insert
+    # bases, so they share the middle 50.
+    cons = "A" * 200 + "C" * 150 + "G" * 200
+    left, right = junction_pieces(cons)
+    assert left == "A" * 200 + "C" * 100
+    assert right == "C" * 100 + "G" * 200
 
 
 # --- breakpoint_and_tsd ------------------------------------------------------
@@ -134,6 +154,63 @@ def test_tsd_is_upper_cased() -> None:
     assert tsd == "CGT"  # window[1997:2000] = "cgt" (1997 % 4 == 1)
 
 
+def test_te_start_outside_left_alignment_is_not_trimmed(ref: str) -> None:
+    # The left piece aligns q 50-250 (to t P); a TE span starting at q 20,
+    # before the alignment, must not move the breakpoint.
+    left = JunctionHit("Chr3", 50, 250, 300, P - 200, P, "+", 60)
+    bp, tsd = breakpoint_and_tsd(left, _right(95, P - 5), 400 + T + 5,
+                                 (20, 200 + T), _window(ref), OFF)  # fmt: skip
+    assert (bp, tsd) == (P, ref[P - 5 : P])
+
+
+def test_te_end_outside_right_alignment_is_not_trimmed(ref: str) -> None:
+    # The right piece aligns q 95-250, i.e. consensus 200+T .. 355+T of
+    # 405+T; a TE end at 380+T, past the alignment, must not move it.
+    right = JunctionHit("Chr3", 95, 250, 300, P - 5, P + 150, "+", 60)
+    bp, tsd = breakpoint_and_tsd(_left(200, P), right, 400 + T + 5,
+                                 (200, 380 + T), _window(ref), OFF)  # fmt: skip
+    assert (bp, tsd) == (P, ref[P - 5 : P])
+
+
+@pytest.mark.parametrize("right_start", [P - 50, P + 50])
+def test_gap_of_max_tsd_is_accepted(ref: str, right_start: int) -> None:
+    # Right q_start chosen so the right piece starts exactly at the TE end:
+    # cons_len - 300 + q_start = 200 + T with cons_len = 400 + T + L.
+    tsd_len = max(0, P - right_start)
+    right = _right(100 - tsd_len, right_start)
+    got = breakpoint_and_tsd(_left(200, P), right, 400 + T + tsd_len,
+                             (200, 200 + T), _window(ref), OFF)  # fmt: skip
+    assert got == (P, ref[right_start:P])
+    assert MAX_TSD == 50
+
+
+@pytest.mark.parametrize("right_start", [P - 51, P + 51])
+def test_gap_beyond_max_tsd_is_inconsistent(ref: str, right_start: int) -> None:
+    tsd_len = max(0, P - right_start)
+    right = _right(100 - tsd_len, right_start)
+    assert breakpoint_and_tsd(_left(200, P), right, 400 + T + tsd_len,
+                              (200, 200 + T), _window(ref), OFF) is None  # fmt: skip
+
+
+def test_iupac_reference_bases_become_n(ref: str) -> None:
+    window = list(_window(ref))
+    window[P - OFF - 3] = "R"
+    window[P - OFF - 1] = "y"
+    bp, tsd = breakpoint_and_tsd(_left(200, P), _right(95, P - 5), 405 + T,
+                                 (200, 200 + T), "".join(window), OFF)  # fmt: skip
+    assert bp == P
+    assert tsd == ref[P - 5 : P - 3] + "N" + ref[P - 2] + "N"
+
+
+def test_breakpoint_clamped_at_zero() -> None:
+    # Left aligns q 0-205 to t 0-1 (a 1 bp toy); the TE starts at 200, so
+    # trimming would give 1 - 5 = -4; clamped to 0.
+    left = JunctionHit("Chr3", 0, 205, 300, 0, 1, "+", 60)
+    right = _right(100, 0)
+    assert breakpoint_and_tsd(left, right, 400 + T, (200, 200 + T), "A" * 100,
+                              0) == (0, "")  # fmt: skip
+
+
 def test_tsd_outside_window_raises(ref: str) -> None:
     with pytest.raises(ValueError, match="window"):
         breakpoint_and_tsd(_left(200, P), _right(97, P - 3), 403 + T,
@@ -150,18 +227,34 @@ def _hit(family: str, qs: int, qe: int, qlen: int = 1000) -> TeHit:
 
 
 def test_te_span() -> None:
+    # cons_len 1000, flank 200: the insert is [200, 800).
     assert te_span([_hit("A", 300, 500), _hit("B", 210, 260),
-                    _hit("A", 480, 700)]) == (210, 700)  # fmt: skip
-    assert te_span([_hit(NO_HIT, 0, 0)]) is None
-    assert te_span([]) is None
+                    _hit("A", 480, 700)], 1000) == (210, 700)  # fmt: skip
+    assert te_span([_hit(NO_HIT, 0, 0)], 1000) is None
+    assert te_span([], 1000) is None
+
+
+def test_te_span_ignores_flank_hits_and_clips_to_insert() -> None:
+    # Hits only in a flank (0-180, 820-1000, and 100-200 which ends where
+    # the insert starts) are ignored; hits reaching into a flank are clipped.
+    flank_only = [_hit("old", 0, 180), _hit("old", 820, 1000), _hit("old", 100, 200)]
+    assert te_span(flank_only, 1000) is None
+    assert te_span([*flank_only, _hit("A", 150, 300), _hit("A", 700, 900)],
+                   1000) == (200, 800)  # fmt: skip
+
+
+def test_insert_hits_keeps_only_hits_overlapping_the_insert() -> None:
+    hits = [_hit("old", 0, 180), _hit("A", 150, 300), _hit(NO_HIT, 0, 0),
+            _hit("B", 799, 900), _hit("old", 800, 1000)]  # fmt: skip
+    assert [h.family for h in insert_hits(hits, 1000)] == ["A", "B"]
 
 
 # --- pick_junction --------------------------------------------------------------
 
 
 def _jh(qs: int, qe: int, ts: int, te: int, strand: str = "+",
-        seq: str = "Chr3") -> JunctionHit:  # fmt: skip
-    return JunctionHit(seq, qs, qe, 300, ts, te, strand)
+        seq: str = "Chr3", mapq: int = 60) -> JunctionHit:  # fmt: skip
+    return JunctionHit(seq, qs, qe, 300, ts, te, strand, mapq)
 
 
 def test_pick_junction_left_prefers_smallest_q_start_then_largest_q_end() -> None:
@@ -190,6 +283,16 @@ def test_pick_junction_window() -> None:
     assert pick_junction([_jh(100, 300, 6001, 6201)], "Chr3", 5000, "right") is None
     # The right piece's t_end is near, but its t_start is not.
     assert pick_junction([_jh(100, 300, 3999, 4199)], "Chr3", 5000, "right") is None
+
+
+def test_pick_junction_prefers_mapq_above_zero() -> None:
+    # The mapq-0 hit has the smaller q_start but a mapq > 0 hit exists.
+    a = _jh(0, 200, 4800, 5000, mapq=0)
+    b = _jh(5, 200, 4805, 5000, mapq=12)
+    assert pick_junction([a, b], "Chr3", 5000, "left") == b
+    # Only mapq-0 hits: they are still used.
+    c = _jh(3, 200, 4803, 5000, mapq=0)
+    assert pick_junction([c, a], "Chr3", 5000, "left") == a
 
 
 def test_pick_junction_rejects_minus_strand_and_other_sequence() -> None:
@@ -267,6 +370,9 @@ needs_minimap2 = pytest.mark.skipif(
 )
 
 GP = 10_000  # true insertion point on the synthetic genome
+ZERO_STATS = {"calls": 0, "consensus": 0, "single_read": 0, "unplaced": 0,
+              "junction_unaligned": 0, "junction_inconsistent": 0,
+              "te_unannotated": 0, "tsd_ambiguous": 0}  # fmt: skip
 TSD5 = 5
 
 
@@ -290,7 +396,10 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> dict:
     pysam.faidx(str(gfa))
     lib = d / "te.fa"
     lib.write_text(f">synTE\n{te}\n")
-    return {"genome": genome, "te": te, "gfa": gfa, "lib": lib, "dir": d}
+    other = d / "other.fa"
+    other.write_text(f">otherTE\n{_rand(1000, rng)}\n")
+    return {"genome": genome, "te": te, "gfa": gfa, "lib": lib, "other": other,
+            "dir": d}  # fmt: skip
 
 
 def _read_sig(world: dict, sid: str, read: str, rng: random.Random,
@@ -334,10 +443,10 @@ def _call(cid: str, cluster_ids: Sequence[str], pos: int,
     )  # fmt: skip
 
 
-def _run(world: dict, calls, clusters, sigs, stats=None) -> list[Site]:
+def _run(world: dict, calls, clusters, sigs, stats=None, lib=None) -> list[Site]:
     return place_calls(
         calls, {c.cluster_id: c for c in clusters},
-        {s.signature_id: s for s in sigs}, world["gfa"], world["lib"],
+        {s.signature_id: s for s in sigs}, world["gfa"], lib or world["lib"],
         engine="spoa", threads=1, workdir=world["dir"], stats=stats,
     )  # fmt: skip
 
@@ -362,8 +471,7 @@ def test_place_calls_consensus(world: dict) -> None:
     assert s.consensus_length == 1405
     assert s.insert_length == 1005
     assert abs(len(s.te_sequence) - 1000) <= 5
-    assert stats == {"calls": 1, "consensus": 1, "single_read": 0, "unplaced": 0,
-                     "junction_unaligned": 0}  # fmt: skip
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1}
     assert not list(world["dir"].glob(".lr-place.*"))
 
 
@@ -392,8 +500,7 @@ def test_place_calls_unplaced(world: dict) -> None:
                                              0, 0, ("synTE",))  # fmt: skip
     assert (b.placement, b.breakpoint, b.families) == (Placement.UNPLACED, GP + 40, ())
     assert [s.call.call_id for s in sites] == ["a", "b"]
-    assert stats == {"calls": 2, "consensus": 0, "single_read": 0, "unplaced": 2,
-                     "junction_unaligned": 0}  # fmt: skip
+    assert stats == {**ZERO_STATS, "calls": 2, "unplaced": 2}
 
 
 def test_place_calls_ids_order_and_missing(tmp_path: Path) -> None:
@@ -419,3 +526,160 @@ def test_families_in_order_merges_consecutive_runs() -> None:
             _hit("A", 500, 700)]  # fmt: skip
     assert families_in_order(list(reversed(hits))) == ("A", "B", "A")
     assert families_in_order([_hit(NO_HIT, 0, 0)]) == ()
+
+
+def _write_genome(path: Path, seq: str) -> Path:
+    path.write_text(">Chr3\n" + "\n".join(seq[i : i + 60]
+                                          for i in range(0, len(seq), 60)) + "\n")  # fmt: skip
+    pysam.faidx(str(path))
+    return path
+
+
+def _sigs_for(genome: str, insert: str, n: int, right_at: int = GP) -> list[Signature]:
+    """``n`` identical reads: genome[:GP] + insert + genome[right_at:]."""
+    return [
+        Signature(
+            signature_id=f"s{i}", kind=SignatureKind.INS,
+            locus=Locus("ref", "Chr3", GP, GP, "+"), insert_length=len(insert),
+            clip_side=ClipSide.NONE, read_id=f"r{i}", query_start=0, query_end=0,
+            mapq=60, sequence=insert, left_flank=genome[GP - 200 : GP],
+            right_flank=genome[right_at : right_at + 200],
+        )
+        for i in range(n)
+    ]  # fmt: skip
+
+
+def _place_one(d: Path, genome: str, lib_text: str, sigs: list[Signature],
+               stats: dict | None = None, pos: int = GP) -> Site:  # fmt: skip
+    gfa = _write_genome(d / "g.fa", genome)
+    lib = d / "te.fa"
+    lib.write_text(lib_text)
+    cl = _cluster("k1", sigs, pos)
+    sites = place_calls([_call("c1", ["k1"], pos)], {"k1": cl},
+                        {s.signature_id: s for s in sigs}, gfa, lib, engine="spoa",
+                        threads=1, workdir=d, stats=stats)  # fmt: skip
+    assert len(sites) == 1
+    return sites[0]
+
+
+@needs_minimap2
+def test_library_te_in_flank_does_not_move_breakpoint(tmp_path: Path) -> None:
+    # An old copy of a library TE ends 20 bp before the site; it sits in the
+    # consensus left flank and must not count as the new insert.
+    rng = random.Random(2)
+    old = _rand(300, rng)
+    genome = _rand(GP - 320, rng) + old + _rand(20, rng) + _rand(10_000, rng)
+    new = _rand(800, rng)
+    sigs = _sigs_for(genome, new + genome[GP - 5 : GP], 3)
+    s = _place_one(tmp_path, genome, f">synTE\n{new}\n>oldTE\n{old}\n", sigs)
+    assert (s.placement, s.breakpoint, s.tsd) == (Placement.CONSENSUS, GP,
+                                                  genome[GP - 5 : GP])  # fmt: skip
+    assert s.families == ("synTE",)
+    assert len(s.te_sequence) <= 805
+
+
+@needs_minimap2
+@pytest.mark.parametrize("insert_len", [60, 90, 150])
+def test_short_inserts_place_exactly(tmp_path: Path, insert_len: int) -> None:
+    # insert = TE + 5 bp TSD copy; the junction pieces hold at most the
+    # insert, so the left piece cannot align through the right flank.
+    rng = random.Random(1)
+    genome = _rand(20_000, rng)
+    te = _rand(insert_len - 5, rng)
+    sigs = _sigs_for(genome, te + genome[GP - 5 : GP], 3)
+    stats: dict[str, int] = {}
+    s = _place_one(tmp_path, genome, f">synTE\n{te}\n", sigs, stats)
+    assert (s.placement, s.breakpoint, s.tsd) == (Placement.CONSENSUS, GP,
+                                                  genome[GP - 5 : GP])  # fmt: skip
+    assert stats["te_unannotated"] == 0
+
+
+@needs_minimap2
+def test_insert_below_annotation_limit_stays_near_site(tmp_path: Path) -> None:
+    # A 40 bp insert (35 bp TE, below min_ins_len 50) gets no TE hit from
+    # minimap2, so nothing is trimmed and a chance match of the TE ends to
+    # the flanking reference may shift the junctions by a base or two; the
+    # left piece must still stop at the site, not run 55 bp into the right
+    # flank as when it held 100 insert bases.
+    rng = random.Random(1)
+    genome = _rand(20_000, rng)
+    te = _rand(35, rng)
+    sigs = _sigs_for(genome, te + genome[GP - 5 : GP], 3)
+    stats: dict[str, int] = {}
+    s = _place_one(tmp_path, genome, f">synTE\n{te}\n", sigs, stats)
+    assert s.placement is Placement.CONSENSUS
+    assert abs(s.breakpoint - GP) <= 3
+    assert stats["te_unannotated"] == 1
+
+
+@needs_minimap2
+def test_large_target_gap_is_inconsistent(tmp_path: Path, world: dict) -> None:
+    # A 100 bp target-site deletion: the right flank resumes at GP + 100.
+    genome = world["genome"]
+    sigs = _sigs_for(genome, world["te"], 3, right_at=GP + 100)
+    stats: dict[str, int] = {}
+    s = _place_one(tmp_path, genome, f">synTE\n{world['te']}\n", sigs, stats)
+    assert (s.placement, s.breakpoint, s.tsd, s.consensus_length) == (
+        Placement.UNPLACED,
+        GP,
+        "",
+        0,
+    )
+    assert stats == {**ZERO_STATS, "calls": 1, "unplaced": 1,
+                     "junction_inconsistent": 1}  # fmt: skip
+
+
+@needs_minimap2
+def test_junction_far_from_call_is_unaligned(world: dict) -> None:
+    rng = random.Random(5)
+    sigs = [_read_sig(world, f"s{i}", f"r{i}", rng) for i in range(3)]
+    stats: dict[str, int] = {}
+    (s,) = _run(world, [_call("c1", ["k1"], GP + 5000)],
+                [_cluster("k1", sigs, GP + 5000)], sigs, stats)  # fmt: skip
+    assert (s.placement, s.breakpoint) == (Placement.UNPLACED, GP + 5000)
+    assert stats == {**ZERO_STATS, "calls": 1, "unplaced": 1,
+                     "junction_unaligned": 1}  # fmt: skip
+
+
+@needs_minimap2
+def test_consensus_without_te_hit_keeps_call_family(world: dict) -> None:
+    rng = random.Random(5)
+    sigs = [_read_sig(world, f"s{i}", f"r{i}", rng) for i in range(3)]
+    stats: dict[str, int] = {}
+    (s,) = _run(world, [_call("c1", ["k1"], GP)], [_cluster("k1", sigs, GP)], sigs,
+                stats, lib=world["other"])  # fmt: skip
+    assert (s.placement, s.breakpoint) == (Placement.CONSENSUS, GP)
+    assert s.families == ("synTE",)
+    assert s.te_sequence == ""
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1, "te_unannotated": 1}
+    (s,) = _run(world, [_call("c1", ["k1"], GP, family=NO_HIT)],
+                [_cluster("k1", sigs, GP)], sigs, lib=world["other"])  # fmt: skip
+    assert s.families == ()
+
+
+@needs_minimap2
+def test_iupac_in_reference_tsd_counts_ambiguous(tmp_path: Path, world: dict) -> None:
+    genome = world["genome"]
+    sigs = _sigs_for(genome, world["te"] + genome[GP - 5 : GP], 3)
+    marked = genome[: GP - 3] + "R" + genome[GP - 2 :]
+    stats: dict[str, int] = {}
+    s = _place_one(tmp_path, marked, f">synTE\n{world['te']}\n", sigs, stats)
+    assert (s.placement, s.breakpoint) == (Placement.CONSENSUS, GP)
+    assert s.tsd == genome[GP - 5 : GP - 3] + "N" + genome[GP - 2 : GP]
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1, "tsd_ambiguous": 1}
+
+
+@needs_minimap2
+def test_temp_dir_removed_after_minimap2_failure(
+    tmp_path: Path, world: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(cmd, out, err):
+        raise RuntimeError("minimap2 failed (exit 1): fake")
+
+    monkeypatch.setattr(place_mod, "run_minimap2", boom)
+    rng = random.Random(5)
+    sigs = [_read_sig(world, f"s{i}", f"r{i}", rng) for i in range(2)]
+    w = {**world, "dir": tmp_path}
+    with pytest.raises(RuntimeError, match="fake"):
+        _run(w, [_call("c1", ["k1"], GP)], [_cluster("k1", sigs, GP)], sigs)
+    assert not list(tmp_path.glob(".lr-place.*"))

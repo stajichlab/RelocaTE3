@@ -397,3 +397,15 @@ def test_dot_reserved_for_empty_in_sites(tmp_path, field):
         write_sites(path, [bad], read_type=ReadType.ONT, reference_id=REF,
                     consensus_engine="abpoa")  # fmt: skip
     assert not path.exists()
+
+
+@pytest.mark.parametrize("key", ["read_type", "reference_id", "schema", "version"])
+def test_extra_meta_rejects_reserved_key(tmp_path, key):
+    from RelocaTE3.longread import tables
+
+    path = tmp_path / "sites.tsv.gz"
+    with pytest.raises(ValueError, match="reserved"):
+        tables._write_table(path, tables.SITE_SCHEMA, tables.SITE_COLUMNS, _sites(),
+                            tables._site_fields, ReadType.ONT, REF,
+                            {key: "x"})  # fmt: skip
+    assert not path.exists()
