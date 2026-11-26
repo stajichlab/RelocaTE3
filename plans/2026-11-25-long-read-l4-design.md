@@ -1,3 +1,5 @@
+> **Implemented 2026-11-26.** Final details that differ from this text are listed in docs/2026-11-26-long-read-l4.md ("Where the plan and the code differ").
+
 # Long-read L4: consensus, exact placement, TSDs, clip-only calls (design)
 
 **Date:** 2026-11-25 (America/Los_Angeles)

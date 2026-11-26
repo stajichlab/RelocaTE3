@@ -49,6 +49,13 @@ dies with SIGILL on the cluster's Opteron nodes. With `CONSENSUS_ENGINE=auto`
 slower and needs about 4-5 GB per worker for 11 kb elements, hence 48 GB for
 8 CPUs.
 
+Measured (job 32486572, 2026-11-26, node r32, AMD EPYC 7713, engine
+abPOA on every set, 8 CPUs): **2 min 25 s** wall for all ten read sets
+(both panels); job peak RSS **6.6 GB** (sacct MaxRSS); largest single
+stage 2.0 GB (`lr-align`, main ONT-HQ 20x), `lr-place` at most 1.6 GB.
+With the spoa fallback expect several times longer and ~5 GB per
+consensus worker. Results: `docs/2026-11-26-long-read-l4.md`.
+
 Overridable environment variables:
 
 | Variable | Default |
