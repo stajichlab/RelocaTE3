@@ -51,13 +51,15 @@ platform; plans/2026-11-26-long-read-l4-plan.md):
 Run (:func:`place_calls`):
 
 7. A call's signatures are the union of its clusters' ``signature_ids``.
-   ``CLIP_ONLY`` calls are ``UNPLACED`` (clip placement comes later). Other
+   ``CLIP_ONLY`` calls are placed from their clips (rules 15-18). Other
    calls: two or more segments give a ``CONSENSUS``, one a ``SINGLE_READ``
    (the segment itself), none ``UNPLACED``.
 8. One minimap2 run aligns every junction piece (``<call_id>|L``,
-   ``<call_id>|R``) to the genome with :data:`JUNCTION_MINIMAP2_ARGS`; one
-   run aligns every consensus (named by ``call_id``) to the TE library with
-   the L3 flags (:func:`annotate.te_minimap2_command`).
+   ``<call_id>|R``; clip pieces ``<call_id>|CL``, ``<call_id>|CR``) to the
+   genome with :data:`JUNCTION_MINIMAP2_ARGS`; one run aligns every
+   consensus (named by ``call_id``; clip consensuses ``<call_id>|SL``,
+   ``<call_id>|SR``) to the TE library with the L3 flags
+   (:func:`annotate.te_minimap2_command`).
 9. A call whose left or right piece has no qualifying hit (rule 4) is
    ``UNPLACED`` like a call without segments: the call position, empty TSD
    and TE sequence, zero lengths; it is counted as ``junction_unaligned``.
@@ -122,6 +124,41 @@ TE pieces is a reference copy):
     marked against another part of its call, and the later part becomes
     the kept site. Sites that are not PASS are never touched. Order and
     ``site_id`` stay; marked sites are counted as ``duplicate``.
+
+Clip-only calls (reads that end inside the TE; the insert is never seen
+whole):
+
+15. Sides (:func:`clip_segments`): the left side (the insertion's left
+    junction) comes from ``CLIP`` signatures clipped ``RIGHT``, segment
+    ``left_flank[-FLANK:] + sequence[:CLIP_TAKE]`` (300); the right side
+    from ``LEFT`` clips, ``sequence[-CLIP_TAKE:] + right_flank[:FLANK]``.
+    A clip needs at least ``MIN_CLIP`` (100) clipped bases and ``FLANK``
+    inner-flank bases. One segment per read (its longest clip; ties: the
+    smallest ``signature_id``), the first ``MAX_READS`` reads by
+    ``read_id``. Each side with segments gets a consensus (rule 2).
+16. Pieces (:func:`clip_piece`): the left consensus's first ``FLANK +
+    JUNCTION_INSERT`` bases, the right consensus's last ``JUNCTION_INSERT
+    + FLANK``, chosen by rule 4 (left by ``t_end``, right by ``t_start``).
+17. Trimming (:func:`clip_te_hits`, :func:`clip_junction_end`), as in rule
+    6 per side: only TE hits over the clipped part count (left ``[FLANK,
+    len)``, right ``[0, len - FLANK)``); the left end is trimmed back to the
+    smallest hit ``query_start`` (:func:`trim_left_end`), the right start
+    forward to the largest ``query_end`` (:func:`trim_right_start`). A
+    side's family is the first of its hits' families in query order.
+18. Sites: both sides aligned -> breakpoint = trimmed left end (clamped at
+    0), TSD from the trimmed right start as in rule 6 (more than
+    ``MAX_TSD`` apart: ``UNPLACED``, ``junction_inconsistent``); placement
+    ``CONSENSUS``, ``te_sequence`` "" and ``insert_length`` 0,
+    ``consensus_length`` the two consensus lengths summed. One side
+    aligned -> ``ONE_SIDED`` with an empty TSD; the breakpoint is that
+    side's junction: the trimmed left end, or the trimmed right start (the
+    first base of the right flank, i.e. the TSD start, not the insertion
+    point); ``consensus_length`` that side's length. Families: the one
+    family the aligned sides' hits give; if the two sides disagree, the
+    call family (none for ``NO_HIT``), counted as ``clip_family_mismatch``;
+    without hits, the call family, counted as ``te_unannotated``. No side
+    aligned -> ``UNPLACED`` (``junction_unaligned`` when a side had a
+    consensus).
 """
 
 from __future__ import annotations
@@ -140,8 +177,8 @@ from RelocaTE3.longread.annotate import (
 )  # fmt: skip
 from RelocaTE3.longread.consensus import consensus
 from RelocaTE3.longread.model import (
-    NO_HIT, Call, CallTier, Cluster, FilterReason, Placement, Signature,
-    SignatureKind, Site, TeHit,
+    NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Placement,
+    Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 
 FLANK = 200  # equals SignatureParams().flank
@@ -153,9 +190,17 @@ REF_PAD = 500  # extra reference fetched beyond WINDOW for TSDs
 PIECE_JOIN = 10  # same-family TE hits this close (or overlapping) are one piece
 MIN_GAP = 10  # smallest uncovered gap between TE pieces that may split
 GAP_MAX_MISMATCH = 0.10  # largest mismatch fraction of an inexact gap match
+CLIP_TAKE = 300  # clipped bases kept next to the junction in a clip segment
+MIN_CLIP = 100  # fewest clipped bases for a clip segment
 JUNCTION_MINIMAP2_ARGS = ("-c", "-x", "map-ont", "--secondary=no")
 
 _SPANNING = (SignatureKind.INS, SignatureKind.SPLIT_INS)
+_SIDES = ("left", "right")
+
+
+def _check_side(side: str) -> None:
+    if side not in _SIDES:
+        raise ValueError(f"side must be 'left' or 'right', got {side!r}")
 
 
 def spanning_segments(
@@ -209,6 +254,83 @@ def junction_pieces(
     """
     n = flank + min(j, max(0, len(cons) - 2 * flank))
     return cons[:n], cons[-n:]
+
+
+def clip_segments(
+    sigs: Iterable[Signature],
+    side: str,
+    flank: int = FLANK,
+    take: int = CLIP_TAKE,
+    min_clip: int = MIN_CLIP,
+    max_reads: int = MAX_READS,
+) -> list[str]:
+    """Build one side's clip segments for a clip-only call (rule 15).
+
+    Args:
+        sigs: Signatures of one call, in any order.
+        side: ``"left"`` (the insertion's left junction: ``RIGHT`` clips,
+            ``left_flank[-flank:] + sequence[:take]``) or ``"right"``
+            (``LEFT`` clips, ``sequence[-take:] + right_flank[:flank]``).
+        flank: Inner-flank bases required, and kept.
+        take: Most clipped bases kept, next to the junction.
+        min_clip: Fewest clipped bases.
+        max_reads: Most reads used.
+
+    Returns:
+        One segment per read (its longest clip; ties: the smallest
+        ``signature_id``), for the first ``max_reads`` reads by ``read_id``,
+        in ``read_id`` order.
+
+    Raises:
+        ValueError: If ``side`` is not ``"left"`` or ``"right"``.
+    """
+    _check_side(side)
+    left = side == "left"
+    want = ClipSide.RIGHT if left else ClipSide.LEFT
+    best: dict[str, Signature] = {}
+    for s in sigs:
+        if s.kind is not SignatureKind.CLIP or s.clip_side is not want:
+            continue
+        inner = s.left_flank if left else s.right_flank
+        if len(s.sequence) < min_clip or len(inner) < flank:
+            continue
+        cur = best.get(s.read_id)
+        if cur is None or (-len(s.sequence), s.signature_id) < (
+            -len(cur.sequence),
+            cur.signature_id,
+        ):
+            best[s.read_id] = s
+    out = []
+    for read_id in sorted(best)[:max_reads]:
+        s = best[read_id]
+        if left:
+            out.append(s.left_flank[len(s.left_flank) - flank :] + s.sequence[:take])
+        else:
+            out.append(s.sequence[max(0, len(s.sequence) - take) :]
+                       + s.right_flank[:flank])  # fmt: skip
+    return out
+
+
+def clip_piece(cons: str, side: str, flank: int = FLANK,
+               j: int = JUNCTION_INSERT) -> str:  # fmt: skip
+    """Junction piece of one side's clip consensus (rule 16).
+
+    Args:
+        cons: Left (``flank + clip``) or right (``clip + flank``) consensus.
+        side: ``"left"`` or ``"right"``.
+        flank: Flank length.
+        j: Clipped bases kept in the piece.
+
+    Returns:
+        ``cons[:flank + j]`` for the left side, ``cons[-(flank + j):]`` for
+        the right.
+
+    Raises:
+        ValueError: If ``side`` is not ``"left"`` or ``"right"``.
+    """
+    _check_side(side)
+    n = flank + j
+    return cons[:n] if side == "left" else cons[max(0, len(cons) - n) :]
 
 
 @dataclass(frozen=True)
@@ -276,6 +398,59 @@ def te_span(
     return min(h.query_start for h in real), max(h.query_end for h in real)
 
 
+def clip_te_hits(
+    hits: Sequence[TeHit], cons_len: int, side: str, flank: int = FLANK
+) -> list[TeHit]:
+    """TE hits of one side's clip consensus over its clipped part (rule 17).
+
+    Args:
+        hits: TE-library hits of that consensus (``NO_HIT`` rows allowed).
+        cons_len: Consensus length.
+        side: ``"left"`` (clipped part ``[flank, cons_len)``) or
+            ``"right"`` (``[0, cons_len - flank)``).
+        flank: Flank length.
+
+    Returns:
+        Real hits overlapping the clipped part, in input order.
+
+    Raises:
+        ValueError: If ``side`` is not ``"left"`` or ``"right"``.
+    """
+    _check_side(side)
+    lo, hi = (flank, cons_len) if side == "left" else (0, cons_len - flank)
+    return [
+        h for h in hits
+        if h.family != NO_HIT and h.query_start < hi and h.query_end > lo
+    ]  # fmt: skip
+
+
+def clip_junction_end(
+    hit: JunctionHit, cons_len: int, hits: Sequence[TeHit], side: str
+) -> int:
+    """Trimmed junction of one side of a clip-only call (rule 17).
+
+    Args:
+        hit: Chosen alignment of the side's piece (:func:`clip_piece`).
+        cons_len: Length of the side's consensus.
+        hits: TE-library hits of that consensus.
+        side: ``"left"`` or ``"right"``.
+
+    Returns:
+        Left: the hit's ``t_end`` trimmed back to the TE start (the
+        smallest ``query_start`` of :func:`clip_te_hits`), the breakpoint.
+        Right: its ``t_start`` trimmed forward to the TE end (the largest
+        ``query_end``), the start of the right flank. Not clamped.
+
+    Raises:
+        ValueError: If ``side`` is not ``"left"`` or ``"right"``.
+    """
+    real = clip_te_hits(hits, cons_len, side)
+    if side == "left":
+        return trim_left_end(hit, min((h.query_start for h in real), default=None))
+    return trim_right_start(hit, cons_len,
+                            max((h.query_end for h in real), default=None))  # fmt: skip
+
+
 def junction_ends(
     left: JunctionHit,
     right: JunctionHit,
@@ -293,17 +468,46 @@ def junction_ends(
     Returns:
         ``(breakpoint, right_start)``; the breakpoint is clamped at 0.
     """
-    bp = left.t_end
-    right_start = right.t_start
-    if te is not None:
-        tqs, tqe = te
-        if left.q_start <= tqs < left.q_end:
-            bp -= left.q_end - tqs
-        rq0 = cons_len - right.q_len + right.q_start
-        rq1 = cons_len - right.q_len + right.q_end
-        if rq0 < tqe <= rq1:
-            right_start += tqe - rq0
-    return max(0, bp), right_start
+    tqs, tqe = te if te is not None else (None, None)
+    bp = trim_left_end(left, tqs)
+    return max(0, bp), trim_right_start(right, cons_len, tqe)
+
+
+def trim_left_end(hit: JunctionHit, te_start: int | None) -> int:
+    """Left junction end, trimmed back to the TE start (rule 6).
+
+    Args:
+        hit: Alignment of a left piece, a prefix of its consensus (piece
+            and consensus coordinates agree).
+        te_start: Consensus position of the TE start, or None.
+
+    Returns:
+        ``hit.t_end``, less ``q_end - te_start`` when ``q_start <=
+        te_start < q_end``; not clamped.
+    """
+    if te_start is not None and hit.q_start <= te_start < hit.q_end:
+        return hit.t_end - (hit.q_end - te_start)
+    return hit.t_end
+
+
+def trim_right_start(hit: JunctionHit, cons_len: int, te_end: int | None) -> int:
+    """Right junction start, trimmed forward to the TE end (rule 6).
+
+    Args:
+        hit: Alignment of a right piece, a suffix of its consensus.
+        cons_len: Length of that consensus.
+        te_end: Consensus position of the TE end (exclusive), or None.
+
+    Returns:
+        ``hit.t_start``, plus ``te_end - rq0`` when ``rq0 < te_end <= rq1``
+        with ``rq = cons_len - q_len + q`` (the hit in consensus
+        coordinates).
+    """
+    rq0 = cons_len - hit.q_len + hit.q_start
+    rq1 = cons_len - hit.q_len + hit.q_end
+    if te_end is not None and rq0 < te_end <= rq1:
+        return hit.t_start + te_end - rq0
+    return hit.t_start
 
 
 def _tsd(ref: str, ref_offset: int, right_start: int, bp: int) -> str:
@@ -522,8 +726,7 @@ def pick_junction(
     Raises:
         ValueError: If ``side`` is not ``"left"`` or ``"right"``.
     """
-    if side not in ("left", "right"):
-        raise ValueError(f"side must be 'left' or 'right', got {side!r}")
+    _check_side(side)
     left = side == "left"
     ok = [
         h for h in hits
@@ -665,6 +868,61 @@ def _part_site(call: Call, placement: Placement, seq: str, part: Part,
     )  # fmt: skip
 
 
+def _side_family(hits: Sequence[TeHit]) -> str | None:
+    fams = families_in_order(hits)
+    return fams[0] if fams else None
+
+
+def _clip_site(call: Call, sides: Mapping[str, str],
+               junctions: Mapping[str, list[JunctionHit]],
+               te_hits: Mapping[str, list[TeHit]], fasta: pysam.FastaFile | None,
+               counts: dict[str, int]) -> Site:  # fmt: skip
+    """Site of a clip-only call from its side consensuses (rules 15-18)."""
+    pos, chrom, cid = call.locus.start, call.locus.sequence_id, call.call_id
+    ends: dict[str, int] = {}
+    fams: dict[str, str | None] = {}
+    for side, cons in sides.items():
+        tag = "L" if side == "left" else "R"
+        hit = pick_junction(junctions.get(f"{cid}|C{tag}", []), chrom, pos, side)
+        if hit is None:
+            continue
+        hits = clip_te_hits(te_hits.get(f"{cid}|S{tag}", []), len(cons), side)
+        ends[side] = clip_junction_end(hit, len(cons), hits, side)
+        fams[side] = _side_family(hits)
+    if not ends:
+        if sides:
+            counts["junction_unaligned"] += 1
+        return _unplaced(call)
+    call_fams = (call.family,) if call.family != NO_HIT else ()
+    found = list(dict.fromkeys(f for f in fams.values() if f is not None))
+    if len(found) == 1:
+        families: tuple[str, ...] = (found[0],)
+    else:
+        families = call_fams
+        counts["te_unannotated" if not found else "clip_family_mismatch"] += 1
+    if len(ends) == 1:
+        (side,) = ends
+        return Site(site_id="", call=call, breakpoint=max(0, ends[side]), tsd="",
+                    placement=Placement.ONE_SIDED,
+                    consensus_length=len(sides[side]), insert_length=0,
+                    families=families, split_from="", te_sequence="")  # fmt: skip
+    bp, rs = max(0, ends["left"]), ends["right"]
+    if abs(rs - bp) > MAX_TSD:
+        counts["junction_inconsistent"] += 1
+        return _unplaced(call)
+    assert fasta is not None
+    offset = max(0, pos - WINDOW - REF_PAD)
+    ref = fasta.fetch(chrom, offset, pos + WINDOW + REF_PAD)
+    tsd = _tsd(ref, offset, rs, bp)
+    if "N" in tsd:
+        counts["tsd_ambiguous"] += 1
+    return Site(site_id="", call=call, breakpoint=bp, tsd=tsd,
+                placement=Placement.CONSENSUS,
+                consensus_length=len(sides["left"]) + len(sides["right"]),
+                insert_length=0, families=families, split_from="",
+                te_sequence="")  # fmt: skip
+
+
 def place_calls(
     calls: Iterable[Call],
     clusters: Mapping[str, Cluster],
@@ -678,7 +936,7 @@ def place_calls(
     merge_window: int,
     stats: dict[str, int] | None = None,
 ) -> list[Site]:
-    """Place every call at an exact breakpoint with its TSD (rules 7-14).
+    """Place every call at an exact breakpoint with its TSD (rules 7-18).
 
     Temporary files live in a hidden directory under ``workdir`` that is
     removed on success and on failure. minimap2 runs only when at least one
@@ -697,12 +955,14 @@ def place_calls(
         merge_window: Duplicate window (rule 14); the caller passes the
             read type's cluster window unless told otherwise.
         stats: If given, filled with ``calls``, ``consensus``,
-            ``single_read``, ``unplaced`` (these three sum to ``calls``),
-            ``junction_unaligned`` and ``junction_inconsistent`` (calls
-            with a consensus left unplaced, rule 9), ``te_unannotated`` and
-            ``tsd_ambiguous`` and ``nested`` (placed sites, rules 10 and
-            13), ``composite_split`` (calls split, rule 13) and
-            ``duplicate`` (sites marked by rule 14).
+            ``single_read``, ``one_sided``, ``unplaced`` (these four sum to
+            ``calls``), ``junction_unaligned`` and
+            ``junction_inconsistent`` (calls with a consensus left
+            unplaced, rules 9 and 18), ``te_unannotated`` and
+            ``tsd_ambiguous`` and ``nested`` (placed sites, rules 10, 13
+            and 18), ``clip_family_mismatch`` (rule 18),
+            ``composite_split`` (calls split, rule 13) and ``duplicate``
+            (sites marked by rule 14).
 
     Returns:
         One site per call (one per part for a split call), ordered by
@@ -732,6 +992,7 @@ def place_calls(
     calls = sorted(calls, key=lambda c: c.call_id)
     kinds: dict[str, Placement] = {}
     cons: dict[str, str] = {}
+    clip_cons: dict[str, dict[str, str]] = {}
     for call in calls:
         if not call.call_id or any(ch.isspace() for ch in call.call_id):
             raise ValueError(
@@ -748,6 +1009,12 @@ def place_calls(
                 raise ValueError(f"call {call.call_id!r}: signature {sid!r} missing")
             sigs.append(signatures[sid])
         if call.tier is CallTier.CLIP_ONLY:
+            sides = {}
+            for side in _SIDES:
+                segs = clip_segments(sigs, side)
+                if segs:
+                    sides[side] = consensus(segs, engine)
+            clip_cons[call.call_id] = sides
             continue
         segs = spanning_segments(sigs)
         if len(segs) >= 2:
@@ -759,17 +1026,26 @@ def place_calls(
 
     junctions: dict[str, list[JunctionHit]] = {}
     te_hits: dict[str, list[TeHit]] = {}
-    if cons:
+    needed = bool(cons) or any(clip_cons.values())
+    if needed:
         if shutil.which("minimap2") is None:
             raise RuntimeError("minimap2 not found on PATH")
         with tempfile.TemporaryDirectory(dir=workdir, prefix=".lr-place.") as tmp:
             tmpdir = Path(tmp)
             jfa, cfa = tmpdir / "junctions.fa", tmpdir / "consensus.fa"
+            names: list[str] = []
             with jfa.open("w") as jfh, cfa.open("w") as cfh:
                 for cid, seq in cons.items():
                     left, right = junction_pieces(seq)
                     jfh.write(f">{cid}|L\n{left}\n>{cid}|R\n{right}\n")
                     cfh.write(f">{cid}\n{seq}\n")
+                    names.append(cid)
+                for cid, sides in clip_cons.items():
+                    for side, seq in sides.items():
+                        tag = "L" if side == "left" else "R"
+                        jfh.write(f">{cid}|C{tag}\n{clip_piece(seq, side)}\n")
+                        cfh.write(f">{cid}|S{tag}\n{seq}\n")
+                        names.append(f"{cid}|S{tag}")
             err = tmpdir / "minimap2.err"
             jpaf = tmpdir / "junctions.paf"
             run_minimap2(["minimap2", *JUNCTION_MINIMAP2_ARGS, "-t", str(threads),
@@ -777,7 +1053,7 @@ def place_calls(
             junctions = _junction_hits(jpaf)
             tpaf = tmpdir / "te.paf"
             run_minimap2(te_minimap2_command(te_library, cfa, threads), tpaf, err)
-            read_of = {cid: cid for cid in cons}
+            read_of = {name: name for name in names}
             with tpaf.open() as fh:
                 for line in fh:
                     if line.strip():
@@ -788,14 +1064,18 @@ def place_calls(
     counts = {"calls": len(calls), "consensus": 0, "single_read": 0, "unplaced": 0,
               "junction_unaligned": 0, "junction_inconsistent": 0,
               "te_unannotated": 0, "tsd_ambiguous": 0, "composite_split": 0,
-              "nested": 0, "duplicate": 0}  # fmt: skip
+              "nested": 0, "duplicate": 0, "one_sided": 0,
+              "clip_family_mismatch": 0}  # fmt: skip
     sites: list[Site] = []
-    fasta = pysam.FastaFile(str(genome)) if cons else None
+    fasta = pysam.FastaFile(str(genome)) if needed else None
     try:
         for call in calls:
             placed: list[Site] = [_unplaced(call)]
             seq = cons.get(call.call_id)
-            if seq is not None:
+            if call.call_id in clip_cons:
+                placed = [_clip_site(call, clip_cons[call.call_id], junctions,
+                                     te_hits, fasta, counts)]  # fmt: skip
+            elif seq is not None:
                 pos, chrom = call.locus.start, call.locus.sequence_id
                 left = pick_junction(junctions.get(f"{call.call_id}|L", []), chrom,
                                      pos, "left")  # fmt: skip

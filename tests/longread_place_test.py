@@ -23,8 +23,9 @@ from RelocaTE3.longread.model import (
     Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
-    FLANK, JUNCTION_INSERT, MAX_READS, MAX_TSD, MIN_GAP, WINDOW, JunctionHit, Part,
-    TePiece, breakpoint_and_tsd, dedup_sites, families_in_order, insert_hits,
+    CLIP_TAKE, FLANK, JUNCTION_INSERT, MAX_READS, MAX_TSD, MIN_CLIP, MIN_GAP, WINDOW,
+    JunctionHit, Part, TePiece, breakpoint_and_tsd, clip_junction_end, clip_piece,
+    clip_segments, clip_te_hits, dedup_sites, families_in_order, insert_hits,
     junction_pieces, locate_gap, pick_junction, place_calls, spanning_segments,
     split_composite, te_pieces, te_span,
 )  # fmt: skip
@@ -554,7 +555,8 @@ GP = 10_000  # true insertion point on the synthetic genome
 ZERO_STATS = {"calls": 0, "consensus": 0, "single_read": 0, "unplaced": 0,
               "junction_unaligned": 0, "junction_inconsistent": 0,
               "te_unannotated": 0, "tsd_ambiguous": 0, "composite_split": 0,
-              "nested": 0, "duplicate": 0}  # fmt: skip
+              "nested": 0, "duplicate": 0, "one_sided": 0,
+              "clip_family_mismatch": 0}  # fmt: skip
 TSD5 = 5
 MERGE = 50  # merge window passed to place_calls (HiFi / ONT-HQ cluster window)
 
@@ -599,12 +601,13 @@ def _read_sig(world: dict, sid: str, read: str, rng: random.Random,
 
 
 def _clip_sig(world: dict, sid: str, read: str) -> Signature:
+    """A RIGHT clip too short (90 bp) to place a clip-only call."""
     g = world["genome"]
     return Signature(
         signature_id=sid, kind=SignatureKind.CLIP,
-        locus=Locus("ref", "Chr3", GP, GP, "+"), insert_length=500,
+        locus=Locus("ref", "Chr3", GP, GP, "+"), insert_length=90,
         clip_side=ClipSide.RIGHT, read_id=read, query_start=0, query_end=0,
-        mapq=60, sequence=world["te"][:500], left_flank=g[GP - 200 : GP],
+        mapq=60, sequence=world["te"][:90], left_flank=g[GP - 200 : GP],
         right_flank="",
     )  # fmt: skip
 
@@ -1092,3 +1095,242 @@ def test_composite_gap_not_in_reference_stays_one_site(tmp_path: Path) -> None:
         "",
     )
     assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1, "nested": 1}
+
+
+# --- clip-only placement -----------------------------------------------------------
+
+
+def _csig(sid: str, read: str, side: ClipSide, clip: str, flank: str) -> Signature:
+    """A CLIP signature: RIGHT has the inner flank on the left, LEFT on the right."""
+    right = side is ClipSide.RIGHT
+    return Signature(
+        signature_id=sid, kind=SignatureKind.CLIP,
+        locus=Locus("ref", "Chr3", GP, GP, "+"), insert_length=len(clip),
+        clip_side=side, read_id=read, query_start=0, query_end=0, mapq=60,
+        sequence=clip, left_flank=flank if right else "",
+        right_flank="" if right else flank,
+    )  # fmt: skip
+
+
+def test_clip_constants() -> None:
+    assert (CLIP_TAKE, MIN_CLIP) == (300, 100)
+
+
+def test_clip_segments_left_side_from_right_clips() -> None:
+    # Left side: flank[-200:] + clip[:300] of RIGHT clips with >= 100 bases.
+    sigs = [
+        _csig("s1", "r1", ClipSide.RIGHT, "A" * 50 + "C" * 400, "x" * 50 + "L" * 200),
+        _csig("s2", "r2", ClipSide.RIGHT, "G" * 99, "L" * 200),  # clip < 100
+        _csig("s3", "r3", ClipSide.RIGHT, "G" * 100, "L" * 199),  # flank < 200
+        _csig("s4", "r4", ClipSide.LEFT, "T" * 400, "R" * 200),  # other side
+        _sig("s5", "r5", "TTTT"),  # not a clip
+        _csig("s6", "r6", ClipSide.RIGHT, "T" * 100, "L" * 200),
+    ]
+    assert clip_segments(sigs, "left") == ["L" * 200 + "A" * 50 + "C" * 250,
+                                           "L" * 200 + "T" * 100]  # fmt: skip
+
+
+def test_clip_segments_right_side_from_left_clips() -> None:
+    # Right side: clip[-300:] + flank[:200] of LEFT clips.
+    sigs = [
+        _csig("s1", "r1", ClipSide.LEFT, "A" * 400 + "C" * 50, "R" * 200 + "y" * 9),
+        _csig("s2", "r2", ClipSide.LEFT, "G" * 99, "R" * 200),
+        _csig("s3", "r3", ClipSide.RIGHT, "T" * 400, "L" * 200),
+    ]
+    assert clip_segments(sigs, "right") == ["A" * 250 + "C" * 50 + "R" * 200]
+    with pytest.raises(ValueError, match="side"):
+        clip_segments(sigs, "middle")
+
+
+def test_clip_segments_one_per_read_and_cap() -> None:
+    # r1: the longest clip wins; r2: equal lengths -> smallest signature_id.
+    sigs = [
+        _csig("s1", "r1", ClipSide.RIGHT, "A" * 150, "L" * 200),
+        _csig("s2", "r1", ClipSide.RIGHT, "C" * 120 + "G" * 40, "L" * 200),
+        _csig("s9", "r2", ClipSide.RIGHT, "T" * 200, "L" * 200),
+        _csig("s5", "r2", ClipSide.RIGHT, "A" * 200, "L" * 200),
+    ]
+    assert clip_segments(sigs, "left") == ["L" * 200 + "C" * 120 + "G" * 40,
+                                           "L" * 200 + "A" * 200]  # fmt: skip
+    many = [_csig(f"s{i:02d}", f"r{i:02d}", ClipSide.RIGHT, "A" * (100 + i),
+                  "L" * 200) for i in reversed(range(25))]  # fmt: skip
+    segs = clip_segments(many, "left")
+    assert [len(x) - 200 for x in segs] == list(range(100, 120))
+
+
+def test_clip_piece() -> None:
+    cons = "L" * 200 + "A" * 150 + "C" * 150
+    assert clip_piece(cons, "left") == "L" * 200 + "A" * 100
+    cons = "A" * 150 + "C" * 150 + "R" * 200
+    assert clip_piece(cons, "right") == "C" * 100 + "R" * 200
+
+
+def test_clip_te_hits_overlap_the_clipped_part_only() -> None:
+    # Left consensus 500: clipped part [200, 500); right: [0, 300).
+    hits = [_hit("flankL", 0, 200, 500), _hit("A", 190, 500, 500),
+            _hit(NO_HIT, 0, 0, 500), _hit("flankR", 300, 500, 500)]  # fmt: skip
+    assert [h.family for h in clip_te_hits(hits, 500, "left")] == ["A", "flankR"]
+    assert [h.family for h in clip_te_hits(hits, 500, "right")] == ["flankL", "A"]
+
+
+def test_clip_junction_end_left_trims_back_to_te_start() -> None:
+    # Left piece aligned one base into the TE (q 0-201 -> t ..GP+1); the TE
+    # starts at consensus 200, so the end moves back 1 to GP.
+    hit = JunctionHit("Chr3", 0, 201, 300, GP - 200, GP + 1, "+", 60)
+    assert clip_junction_end(hit, 500, [_hit("A", 200, 500, 500)], "left") == GP
+    # A hit only in the flank does not count: no trimming.
+    assert clip_junction_end(hit, 500, [_hit("A", 0, 150, 500)], "left") == GP + 1
+    assert clip_junction_end(hit, 500, [], "left") == GP + 1
+
+
+def test_clip_junction_end_right_trims_forward_to_te_end() -> None:
+    # Right consensus 500, piece = cons[200:500]; aligned q 98-300 ->
+    # consensus 298-500 at t GP-7. The TE ends at consensus 300, so the
+    # start moves forward 2 to GP-5.
+    hit = JunctionHit("Chr3", 98, 300, 300, GP - 7, GP + 195, "+", 60)
+    assert clip_junction_end(hit, 500, [_hit("A", 0, 300, 500)], "right") == GP - 5
+    assert clip_junction_end(hit, 500, [_hit("A", 350, 500, 500)], "right") == GP - 7
+    assert clip_junction_end(hit, 500, [], "right") == GP - 7
+
+
+CLIP_LENGTHS = (350, 800, 2000)
+
+
+@pytest.fixture(scope="module")
+def clip_world(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    # A 6 kb TE inserted at GP with a 5 bp TSD: the sample reads
+    # genome[:GP] + te + genome[GP-5:]. Reads ending inside the TE give
+    # RIGHT clips (aligned up to GP, clip = te[:k]); reads starting inside
+    # it give LEFT clips (aligned from GP-5, clip = te[-k:]).
+    rng = random.Random(31)
+    genome = _rand(30_000, rng)
+    te = _rand(6000, rng)
+    d = tmp_path_factory.mktemp("clip")
+    gfa = _write_genome(d / "g.fa", genome)
+    lib = d / "te.fa"
+    lib.write_text(f">synTE\n{te}\n")
+    split = d / "split.fa"
+    split.write_text(f">teA\n{te[:3000]}\n>teB\n{te[3000:]}\n")
+    return {"genome": genome, "te": te, "gfa": gfa, "lib": lib, "split": split,
+            "dir": d}  # fmt: skip
+
+
+def _clip_sigs(cw: dict, side: ClipSide, lengths: Sequence[int] = CLIP_LENGTHS,
+               seed: int = 7) -> list[Signature]:  # fmt: skip
+    rng = random.Random(seed)
+    g, te = cw["genome"], cw["te"]
+    out = []
+    for i, k in enumerate(lengths):
+        if side is ClipSide.RIGHT:
+            clip, flank = te[:k], g[GP - 200 : GP]
+        else:
+            clip, flank = te[-k:], g[GP - 5 : GP + 195]
+        out.append(_csig(f"{side}{i}", f"{side}_r{i}", side, _sub(clip, 0.01, rng),
+                         flank))  # fmt: skip
+    return out
+
+
+def _clip_run(cw: dict, sigs: list[Signature], family: str = "synTE",
+              lib: Path | None = None, stats: dict | None = None) -> Site:  # fmt: skip
+    call = _call("c1", ["k1"], GP - 3, tier=CallTier.CLIP_ONLY, family=family)
+    (site,) = place_calls(
+        [call], {"k1": _cluster("k1", sigs, GP - 3)},
+        {s.signature_id: s for s in sigs}, cw["gfa"], lib or cw["lib"],
+        engine="spoa", threads=1, workdir=cw["dir"], merge_window=MERGE,
+        stats=stats,
+    )  # fmt: skip
+    return site
+
+
+@needs_minimap2
+def test_clip_only_both_sides_gives_breakpoint_and_tsd(clip_world: dict) -> None:
+    sigs = _clip_sigs(clip_world, ClipSide.RIGHT) + _clip_sigs(clip_world,
+                                                               ClipSide.LEFT)  # fmt: skip
+    stats: dict[str, int] = {}
+    s = _clip_run(clip_world, sigs, stats=stats)
+    g = clip_world["genome"]
+    assert (s.placement, s.breakpoint, s.tsd) == (Placement.CONSENSUS, GP,
+                                                  g[GP - 5 : GP])  # fmt: skip
+    assert s.families == ("synTE",)
+    # Each side's consensus is 200 flank + 300 clip bases.
+    assert (s.te_sequence, s.insert_length, s.consensus_length) == ("", 0, 1000)
+    assert s.site_id == f"ref:Chr3:{GP}"
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1}
+    assert not list(clip_world["dir"].glob(".lr-place.*"))
+
+
+@needs_minimap2
+def test_clip_only_one_side(clip_world: dict) -> None:
+    # Only RIGHT clips: the left junction alone; breakpoint = its end, GP.
+    stats: dict[str, int] = {}
+    s = _clip_run(clip_world, _clip_sigs(clip_world, ClipSide.RIGHT), stats=stats)
+    assert (s.placement, s.breakpoint, s.tsd, s.families, s.consensus_length,
+            s.insert_length, s.te_sequence) == (Placement.ONE_SIDED, GP, "",
+                                                ("synTE",), 500, 0, "")  # fmt: skip
+    assert stats == {**ZERO_STATS, "calls": 1, "one_sided": 1}
+    # Only LEFT clips: the right junction alone; breakpoint = its start, the
+    # TSD start GP - 5.
+    s = _clip_run(clip_world, _clip_sigs(clip_world, ClipSide.LEFT))
+    assert (s.placement, s.breakpoint, s.tsd) == (Placement.ONE_SIDED, GP - 5, "")
+
+
+@needs_minimap2
+def test_clip_only_short_clips_are_ignored(clip_world: dict) -> None:
+    # RIGHT clips of 99 bp give no left side: one-sided from the LEFT clips.
+    short = _clip_sigs(clip_world, ClipSide.RIGHT, lengths=(99, 99, 99))
+    s = _clip_run(clip_world, short + _clip_sigs(clip_world, ClipSide.LEFT))
+    assert (s.placement, s.breakpoint) == (Placement.ONE_SIDED, GP - 5)
+    # Only short clips: unplaced at the call position.
+    stats: dict[str, int] = {}
+    s = _clip_run(clip_world, short, stats=stats)
+    assert (s.placement, s.breakpoint, s.families) == (Placement.UNPLACED, GP - 3,
+                                                       ("synTE",))  # fmt: skip
+    assert stats == {**ZERO_STATS, "calls": 1, "unplaced": 1}
+
+
+@needs_minimap2
+def test_clip_only_family_mismatch_keeps_call_family(clip_world: dict) -> None:
+    # Library teA = te[:3000], teB = te[3000:]: the left clips hit teA, the
+    # right clips teB.
+    sigs = _clip_sigs(clip_world, ClipSide.RIGHT) + _clip_sigs(clip_world,
+                                                               ClipSide.LEFT)  # fmt: skip
+    stats: dict[str, int] = {}
+    s = _clip_run(clip_world, sigs, family="teA", lib=clip_world["split"],
+                  stats=stats)  # fmt: skip
+    assert (s.placement, s.breakpoint, s.families) == (Placement.CONSENSUS, GP,
+                                                       ("teA",))  # fmt: skip
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1,
+                     "clip_family_mismatch": 1}  # fmt: skip
+    s = _clip_run(clip_world, sigs, family=NO_HIT, lib=clip_world["split"])
+    assert s.families == ()
+    # One side only takes that side's family, whatever the call says.
+    s = _clip_run(clip_world, _clip_sigs(clip_world, ClipSide.LEFT), family="teA",
+                  lib=clip_world["split"])  # fmt: skip
+    assert (s.placement, s.families) == (Placement.ONE_SIDED, ("teB",))
+
+
+@needs_minimap2
+def test_clip_only_without_te_hit_keeps_call_family(clip_world: dict) -> None:
+    other = clip_world["dir"] / "other.fa"
+    other.write_text(f">otherTE\n{_rand(2000, random.Random(8))}\n")
+    sigs = _clip_sigs(clip_world, ClipSide.RIGHT) + _clip_sigs(clip_world,
+                                                               ClipSide.LEFT)  # fmt: skip
+    stats: dict[str, int] = {}
+    s = _clip_run(clip_world, sigs, lib=other, stats=stats)
+    assert (s.placement, s.breakpoint, s.families) == (Placement.CONSENSUS, GP,
+                                                       ("synTE",))  # fmt: skip
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1, "te_unannotated": 1}
+
+
+@needs_minimap2
+def test_clip_only_large_target_gap_is_inconsistent(clip_world: dict) -> None:
+    # The right side resumes 100 bp after the left junction (> MAX_TSD).
+    g, te = clip_world["genome"], clip_world["te"]
+    right = [_csig(f"x{i}", f"xr{i}", ClipSide.LEFT, te[-k:], g[GP + 100 : GP + 300])
+             for i, k in enumerate(CLIP_LENGTHS)]  # fmt: skip
+    stats: dict[str, int] = {}
+    s = _clip_run(clip_world, _clip_sigs(clip_world, ClipSide.RIGHT) + right,
+                  stats=stats)  # fmt: skip
+    assert (s.placement, s.breakpoint, s.tsd) == (Placement.UNPLACED, GP - 3, "")
+    assert stats == {**ZERO_STATS, "calls": 1, "unplaced": 1,
+                     "junction_inconsistent": 1}  # fmt: skip
