@@ -22,9 +22,10 @@ from RelocaTE3.longread.model import (
     Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
-    FLANK, JUNCTION_INSERT, MAX_READS, MAX_TSD, WINDOW, JunctionHit,
-    breakpoint_and_tsd, dedup_sites, families_in_order, insert_hits, junction_pieces,
-    pick_junction, place_calls, spanning_segments, te_span,
+    FLANK, JUNCTION_INSERT, MAX_READS, MAX_TSD, MIN_GAP, WINDOW, JunctionHit, Part,
+    TePiece, breakpoint_and_tsd, dedup_sites, families_in_order, insert_hits,
+    junction_pieces, locate_gap, pick_junction, place_calls, spanning_segments,
+    split_composite, te_pieces, te_span,
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams
 
@@ -266,6 +267,168 @@ def test_insert_hits_keeps_only_hits_overlapping_the_insert() -> None:
     assert [h.family for h in insert_hits(hits, 1000)] == ["A", "B"]
 
 
+# --- composite inserts: pieces, gap search, split -------------------------------
+
+
+def test_min_gap() -> None:
+    assert MIN_GAP == 10
+
+
+def test_te_pieces_merge_same_family_runs_within_10_bp() -> None:
+    hits = [_hit("A", 505, 700), _hit("A", 200, 500), _hit("B", 700, 900),
+            _hit("A", 950, 1100, 2000), _hit("A", 1000, 1050, 2000), _hit(NO_HIT, 0, 0)]  # fmt: skip
+    assert te_pieces(hits) == [TePiece("A", 200, 700), TePiece("B", 700, 900),
+                               TePiece("A", 950, 1100)]  # fmt: skip
+    # 11 bp apart: two pieces of one family.
+    assert te_pieces([_hit("A", 200, 500), _hit("A", 511, 700)]) == [
+        TePiece("A", 200, 500), TePiece("A", 511, 700)]  # fmt: skip
+    assert te_pieces([]) == []
+
+
+def test_locate_gap_exact_leftmost(ref: str) -> None:
+    w = _window(ref)
+    g = ref[P - 5 : P + 26]
+    assert locate_gap(g, w, OFF, P) == P - 5
+    # Two exact copies in the window: the leftmost wins.
+    doubled = w[: P - OFF + 100] + g + w[P - OFF + 100 + len(g) :]
+    assert locate_gap(g, doubled, OFF, P) == P - 5
+    assert locate_gap(g, w.lower(), OFF, P) == P - 5
+
+
+def test_locate_gap_hamming_up_to_ten_percent(ref: str) -> None:
+    w = _window(ref)
+    g = ref[P - 5 : P + 25]  # 30 bp: up to 3 mismatches
+
+    def mutate(seq: str, at: Sequence[int]) -> str:
+        out = list(seq)
+        for i in at:
+            out[i] = "A" if out[i] != "A" else "C"
+        return "".join(out)
+
+    assert locate_gap(mutate(g, [15]), w, OFF, P) == P - 5
+    assert locate_gap(mutate(g, [2, 15, 28]), w, OFF, P) == P - 5
+    assert locate_gap(mutate(g, [2, 9, 15, 28]), w, OFF, P) is None
+
+
+def test_locate_gap_hamming_ties_go_left() -> None:
+    # Window = 100 C + ACGTAAAAAT + 100 C + ACGTAAAAAG + 100 C; the gap
+    # ACGTAAAAAA is one mismatch from both copies -> the left one.
+    w = "C" * 100 + "ACGTAAAAAT" + "C" * 100 + "ACGTAAAAAG" + "C" * 100
+    assert locate_gap("ACGTAAAAAA", w, 0, 150) == 100
+
+
+def test_locate_gap_searches_only_within_window_of_position(ref: str) -> None:
+    # The fetched reference reaches past position + WINDOW, but the search
+    # stops there.
+    full = ref
+    g = ref[P + WINDOW + 10 : P + WINDOW + 40]
+    assert locate_gap(g, full, 0, P) is None
+    assert locate_gap(g, full, 0, P + 100) == P + WINDOW + 10
+    g = ref[P - WINDOW - 40 : P - WINDOW - 10]
+    assert locate_gap(g, full, 0, P) is None
+    # A match ending exactly at position + WINDOW is inside.
+    g = ref[P + WINDOW - 30 : P + WINDOW]
+    assert locate_gap(g, full, 0, P) == P + WINDOW - 30
+
+
+P2 = P + 26  # second insertion of a composite pair
+
+
+def _composite(ref: str, a: str, b: str, gap: str | None = None) -> str:
+    """ref[P-200:P] + a + ref[P-5:P2] + b + ref[P2-3:P2+200]."""
+    g = ref[P - 5 : P2] if gap is None else gap
+    return ref[P - 200 : P] + a + g + b + ref[P2 - 3 : P2 + 200]
+
+
+def test_split_composite_two_insertions(ref: str) -> None:
+    a, b = "A" * 300, "C" * 200
+    cons = _composite(ref, a, b)
+    pieces = [TePiece("teA", 200, 500), TePiece("teB", 531, 731)]
+    assert cons[500:531] == ref[P - 5 : P2]
+    # bp from the left junction is P; the right start is P2 - 3.
+    parts = split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF, P)
+    assert parts == [Part(P, ref[P - 5 : P], ("teA",), 200, 500),
+                     Part(P2, ref[P2 - 3 : P2], ("teB",), 531, 731)]  # fmt: skip
+
+
+def test_split_composite_right_start_after_breakpoint_gives_empty_tsd(
+    ref: str,
+) -> None:
+    # Gap found at s = P + 2 > bp = P -> first TSD ""; right start P2 + 1
+    # after bp2 = P2 -> second TSD "".
+    cons = (
+        ref[P - 200 : P] + "A" * 300 + ref[P + 2 : P2] + "C" * 200 + ref[P2 : P2 + 200]
+    )
+    pieces = [TePiece("teA", 200, 500), TePiece("teB", 524, 724)]
+    parts = split_composite(pieces, cons, P, P2 + 1, _window(ref), OFF, P)
+    assert parts == [Part(P, "", ("teA",), 200, 500),
+                     Part(P2, "", ("teB",), 524, 724)]  # fmt: skip
+
+
+def test_split_composite_three_parts_and_small_gaps(ref: str) -> None:
+    # teA | 31 bp gap | teB + 3 bp + teC | 31 bp gap | teD: the 3 bp gap
+    # does not split, so the middle part holds teB and teC.
+    p3 = P2 + 40
+    g1, g2 = ref[P - 5 : P2], ref[P2 - 3 : p3]  # 31 and 43 bp
+    cons = (ref[P - 200 : P] + "A" * 100 + g1 + "C" * 100 + "GTA" + "G" * 100
+            + g2 + "T" * 100 + ref[p3 - 4 : p3 + 200])  # fmt: skip
+    pieces = [TePiece("teA", 200, 300), TePiece("teB", 331, 431),
+              TePiece("teC", 434, 534), TePiece("teD", 577, 677)]  # fmt: skip
+    parts = split_composite(pieces, cons, P, p3 - 4, _window(ref), OFF, P)
+    assert parts == [
+        Part(P, ref[P - 5 : P], ("teA",), 200, 300),
+        Part(P2, ref[P2 - 3 : P2], ("teB", "teC"), 331, 534),
+        Part(p3, ref[p3 - 4 : p3], ("teD",), 577, 677),
+    ]  # fmt: skip
+
+
+def test_split_composite_merges_repeated_family_in_a_part(ref: str) -> None:
+    cons = _composite(ref, "A" * 300, "C" * 200)
+    pieces = [TePiece("teA", 200, 300), TePiece("teA", 303, 500),
+              TePiece("teB", 531, 731)]  # fmt: skip
+    parts = split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF, P)
+    assert parts is not None
+    assert [(p.families, p.start, p.end) for p in parts] == [
+        (("teA",), 200, 500), (("teB",), 531, 731)]  # fmt: skip
+
+
+def test_split_composite_none_without_qualifying_gap(ref: str) -> None:
+    w = _window(ref)
+    cons = _composite(ref, "A" * 300, "C" * 200)
+    # One piece, or adjacent pieces (Retro1 + mPing + Retro1, no gap).
+    assert split_composite([TePiece("teA", 200, 731)], cons, P, P2 - 3, w, OFF,
+                           P) is None  # fmt: skip
+    nested = [TePiece("Retro1", 200, 400), TePiece("mPing", 400, 500),
+              TePiece("Retro1", 505, 731)]  # fmt: skip
+    assert split_composite(nested, cons, P, P2 - 3, w, OFF, P) is None
+    # A 9 bp gap is too small; overlapping pieces have no gap.
+    assert split_composite([TePiece("teA", 200, 522), TePiece("teB", 531, 731)],
+                           cons, P, P2 - 3, w, OFF, P) is None  # fmt: skip
+    assert split_composite([TePiece("teA", 200, 600), TePiece("teB", 531, 731)],
+                           cons, P, P2 - 3, w, OFF, P) is None  # fmt: skip
+
+
+def test_split_composite_none_when_gap_not_in_reference(ref: str) -> None:
+    gap = _rand(31, random.Random(99))
+    assert locate_gap(gap, _window(ref), OFF, P) is None
+    cons = _composite(ref, "A" * 300, "C" * 200, gap=gap)
+    pieces = [TePiece("teA", 200, 500), TePiece("teB", 531, 731)]
+    assert split_composite(pieces, cons, P, P2 - 3, _window(ref), OFF, P) is None
+
+
+def test_split_composite_none_when_a_tsd_is_too_long(ref: str) -> None:
+    cons = _composite(ref, "A" * 300, "C" * 200)
+    pieces = [TePiece("teA", 200, 500), TePiece("teB", 531, 731)]
+    w = _window(ref)
+    # Gap found at P - 5: a breakpoint 46 bp after it is too far (51 > 50)...
+    assert split_composite(pieces, cons, P + 46, P2 - 3, w, OFF, P) is None
+    assert split_composite(pieces, cons, P + 45, P2 - 3, w, OFF, P) is not None
+    # ... and so is a right start 51 bp before bp2 = P2.
+    assert split_composite(pieces, cons, P, P2 - 51, w, OFF, P) is None
+    assert split_composite(pieces, cons, P, P2 + 51, w, OFF, P) is None
+    assert split_composite(pieces, cons, P, P2 - 50, w, OFF, P) is not None
+
+
 # --- pick_junction --------------------------------------------------------------
 
 
@@ -389,7 +552,8 @@ needs_minimap2 = pytest.mark.skipif(
 GP = 10_000  # true insertion point on the synthetic genome
 ZERO_STATS = {"calls": 0, "consensus": 0, "single_read": 0, "unplaced": 0,
               "junction_unaligned": 0, "junction_inconsistent": 0,
-              "te_unannotated": 0, "tsd_ambiguous": 0, "duplicate": 0}  # fmt: skip
+              "te_unannotated": 0, "tsd_ambiguous": 0, "composite_split": 0,
+              "nested": 0, "duplicate": 0}  # fmt: skip
 TSD5 = 5
 MERGE = 50  # merge window passed to place_calls (HiFi / ONT-HQ cluster window)
 
@@ -821,3 +985,95 @@ def test_dedup_leaves_filtered_sites_alone() -> None:
 def test_dedup_rejects_negative_window() -> None:
     with pytest.raises(ValueError, match="merge_window"):
         dedup_sites([], -1)
+
+
+# --- composite inserts (real minimap2) -------------------------------------------
+
+
+def _place_sites(d: Path, genome: str, lib_text: str, sigs: list[Signature],
+                 stats: dict | None = None) -> list[Site]:  # fmt: skip
+    gfa = _write_genome(d / "g.fa", genome)
+    lib = d / "te.fa"
+    lib.write_text(lib_text)
+    return place_calls([_call("c1", ["k1"], GP)], {"k1": _cluster("k1", sigs, GP)},
+                       {s.signature_id: s for s in sigs}, gfa, lib, engine="spoa",
+                       threads=1, workdir=d, merge_window=MERGE,
+                       stats=stats)  # fmt: skip
+
+
+@needs_minimap2
+@pytest.mark.parametrize(("spacing", "mismatch"), [(26, False), (26, True),
+                                                   (200, False)])  # fmt: skip
+def test_composite_insert_splits_into_two_sites(
+    tmp_path: Path, spacing: int, mismatch: bool
+) -> None:
+    # Reads: genome[..p1] + A + genome[p1-5 : p2] + B + genome[p2-3 ..]
+    # (insertion A at p1 with a 5 bp TSD, B at p2 with a 3 bp TSD). With a
+    # 200 bp spacing the right start is 197 bp after the breakpoint, which
+    # rule 6 alone would reject.
+    rng = random.Random(4)
+    genome = _rand(20_000, rng)
+    a, b = _rand(800, rng), _rand(600, rng)
+    p1, p2 = GP, GP + spacing
+    gap = genome[p1 - 5 : p2]
+    if mismatch:  # one consensus base differs from the reference
+        gap = gap[:15] + ("A" if gap[15] != "A" else "C") + gap[16:]
+    insert = a + gap + b + genome[p2 - 3 : p2]
+    sigs = _sigs_for(genome, insert, 3, right_at=p2)
+    stats: dict[str, int] = {}
+    sites = _place_sites(tmp_path, genome, f">teA\n{a}\n>teB\n{b}\n", sigs, stats)
+    cons_len = 200 + len(insert) + 200
+    assert [(s.site_id, s.breakpoint, s.tsd, s.families, s.split_from,
+             s.placement, s.consensus_length) for s in sites] == [
+        (f"ref:Chr3:{p1}", p1, genome[p1 - 5 : p1], ("teA",), "c1",
+         Placement.CONSENSUS, cons_len),
+        (f"ref:Chr3:{p2}", p2, genome[p2 - 3 : p2], ("teB",), "c1",
+         Placement.CONSENSUS, cons_len),
+    ]  # fmt: skip
+    assert [s.te_sequence for s in sites] == [a, b]
+    assert [s.insert_length for s in sites] == [800, 600]
+    assert all(s.call.call_id == "c1" for s in sites)
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1, "composite_split": 1}
+
+
+@needs_minimap2
+def test_nested_insert_stays_one_site(tmp_path: Path) -> None:
+    # Retro1 + mPing + Retro1 with no gap between them.
+    rng = random.Random(6)
+    genome = _rand(20_000, rng)
+    retro, mping = _rand(600, rng), _rand(430, rng)
+    insert = retro + mping + retro + genome[GP - 5 : GP]
+    sigs = _sigs_for(genome, insert, 3)
+    stats: dict[str, int] = {}
+    (s,) = _place_sites(tmp_path, genome, f">Retro1\n{retro}\n>mPing\n{mping}\n",
+                        sigs, stats)  # fmt: skip
+    assert (s.breakpoint, s.tsd, s.families, s.split_from) == (
+        GP,
+        genome[GP - 5 : GP],
+        ("Retro1", "mPing", "Retro1"),
+        "",
+    )
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1, "nested": 1}
+
+
+@needs_minimap2
+def test_composite_gap_not_in_reference_stays_one_site(tmp_path: Path) -> None:
+    rng = random.Random(4)
+    genome = _rand(20_000, rng)
+    a, b = _rand(800, rng), _rand(600, rng)
+    gap = _rand(31, random.Random(77))
+    p2 = GP + 26
+    insert = a + gap + b + genome[p2 - 3 : p2]
+    sigs = _sigs_for(genome, insert, 3, right_at=p2)
+    stats: dict[str, int] = {}
+    (s,) = _place_sites(tmp_path, genome, f">teA\n{a}\n>teB\n{b}\n", sigs, stats)
+    # Not split: one site at the left junction; the right side starts at
+    # p2 - 3 = GP + 23, after the breakpoint, so the TSD is empty.
+    assert (s.placement, s.breakpoint, s.tsd, s.families, s.split_from) == (
+        Placement.CONSENSUS,
+        GP,
+        "",
+        ("teA", "teB"),
+        "",
+    )
+    assert stats == {**ZERO_STATS, "calls": 1, "consensus": 1, "nested": 1}
