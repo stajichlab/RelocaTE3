@@ -8,13 +8,13 @@ from pathlib import Path
 import pytest
 
 from RelocaTE3.longread.model import (
-    NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Locus, ReadType,
-    Signature, SignatureKind, TeHit,
+    NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Locus, Placement,
+    ReadType, Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.tables import (
-    CALL_COLUMNS, CLUSTER_COLUMNS, SIGNATURE_COLUMNS, read_calls, read_clusters,
-    read_signatures, read_te_hits, write_calls, write_clusters,
-    write_signatures, write_te_hits,
+    CALL_COLUMNS, CLUSTER_COLUMNS, SIGNATURE_COLUMNS, SITE_COLUMNS, read_calls,
+    read_clusters, read_signatures, read_sites, read_te_hits, write_calls,
+    write_clusters, write_signatures, write_sites, write_te_hits,
 )  # fmt: skip
 
 REF = "msu7"
@@ -300,3 +300,100 @@ def test_ambiguous_call_cluster_ids_rejected(tmp_path):
         write_calls(path, [bad], read_type=ReadType.ONT, reference_id=REF)
     assert not path.exists()
     assert not Path(f"{path}.partial").exists()
+
+
+def _sites() -> list[Site]:
+    call1, call2 = _calls()
+    return [
+        Site("site1", call1, 103, "TAA", Placement.CONSENSUS, 436, 430,
+             ("mPing",), "", "ACGT"),
+        Site("site2", call2, 5000, "", Placement.UNPLACED, 0, 0, (), "", ""),
+        Site("site3", call1, 2100, "GCA", Placement.SINGLE_READ, 900, 860,
+             ("mPing",), "call1", "NNNN"),
+        Site("site4", call1, 120, "ACGTA", Placement.ONE_SIDED, 9000, 8800,
+             ("Retro1", "mPing", "Retro1"), "", "ACGTACGT"),
+    ]  # fmt: skip
+
+
+def _blank_te(site: Site) -> Site:
+    return Site(**{**site.__dict__, "te_sequence": ""})
+
+
+def test_sites_round_trip_and_metadata(tmp_path):
+    path = tmp_path / "sites.tsv.gz"
+    n = write_sites(path, _sites(), read_type=ReadType.ONT_HQ, reference_id=REF,
+                    consensus_engine="abpoa")  # fmt: skip
+    assert n == 4
+    meta, rows = read_sites(path)
+    assert meta["schema"] == "lr-sites"
+    assert meta["read_type"] == "ont-hq"
+    assert meta["reference_id"] == REF
+    assert meta["consensus_engine"] == "abpoa"
+    assert list(rows) == [_blank_te(s) for s in _sites()]
+
+
+def test_site_file_layout(tmp_path):
+    path = tmp_path / "sites.tsv.gz"
+    write_sites(path, _sites(), read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="spoa")  # fmt: skip
+    with gzip.open(path, "rt") as fh:
+        lines = fh.read().split("\n")
+    assert lines[0].endswith("\tconsensus_engine=spoa")
+    assert lines[1] == "\t".join(SITE_COLUMNS)
+    assert SITE_COLUMNS[1 : 1 + len(CALL_COLUMNS)] == CALL_COLUMNS
+    rows = [dict(zip(SITE_COLUMNS, line.split("\t"))) for line in lines[2:6]]
+    assert [r["tsd"] for r in rows] == ["TAA", ".", "GCA", "ACGTA"]
+    assert [r["tsd_length"] for r in rows] == ["3", "0", "3", "5"]
+    assert [r["families"] for r in rows] == ["mPing", ".", "mPing",
+                                             "Retro1,mPing,Retro1"]  # fmt: skip
+    assert [r["split_from"] for r in rows] == [".", ".", "call1", "."]
+    assert [r["placement"] for r in rows] == [
+        "consensus", "unplaced", "single_read", "one_sided"]  # fmt: skip
+    assert rows[0]["position"] == "100" and rows[0]["breakpoint"] == "103"
+
+
+def test_read_sites_requires_consensus_engine(tmp_path):
+    good = tmp_path / "good.tsv.gz"
+    write_sites(good, _sites()[:1], read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="abpoa")  # fmt: skip
+    with gzip.open(good, "rt") as fh:
+        lines = fh.read().rstrip("\n").split("\n")
+    lines[0] = lines[0].replace("\tconsensus_engine=abpoa", "")
+    bad = _write_raw(tmp_path / "bad.tsv.gz", lines)
+    with pytest.raises(ValueError, match="consensus_engine"):
+        read_sites(bad)
+
+
+def test_read_sites_rejects_calls_file(tmp_path):
+    path = tmp_path / "calls.tsv.gz"
+    write_calls(path, _calls(), read_type=ReadType.ONT, reference_id=REF)
+    with pytest.raises(ValueError, match="wrong schema"):
+        read_sites(path)
+
+
+@pytest.mark.parametrize("engine", ["", "a\tb", "a\nb"])
+def test_bad_consensus_engine_refused(tmp_path, engine):
+    path = tmp_path / "sites.tsv.gz"
+    with pytest.raises(ValueError):
+        write_sites(path, _sites(), read_type=ReadType.ONT, reference_id=REF,
+                    consensus_engine=engine)  # fmt: skip
+    assert not path.exists()
+    assert not Path(f"{path}.partial").exists()
+
+
+def test_old_tables_have_no_extra_metadata(tmp_path):
+    path = tmp_path / "calls.tsv.gz"
+    write_calls(path, _calls(), read_type=ReadType.ONT, reference_id=REF)
+    meta, _ = read_calls(path)
+    assert set(meta) == {"schema", "version", "read_type", "reference_id"}
+
+
+@pytest.mark.parametrize("field", ["families", "split_from"])
+def test_dot_reserved_for_empty_in_sites(tmp_path, field):
+    path = tmp_path / "sites.tsv.gz"
+    value = (".",) if field == "families" else "."
+    bad = Site(**{**_sites()[0].__dict__, field: value})
+    with pytest.raises(ValueError, match="reserved"):
+        write_sites(path, [bad], read_type=ReadType.ONT, reference_id=REF,
+                    consensus_engine="abpoa")  # fmt: skip
+    assert not path.exists()

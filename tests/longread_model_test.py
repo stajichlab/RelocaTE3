@@ -130,3 +130,59 @@ def test_call_passed() -> None:
     assert not Call(filters=(FilterReason.LOW_SUPPORT,), **common).passed
     with pytest.raises(ValueError, match="insertion point"):
         Call(filters=(), **{**common, "locus": Locus("ref", "Chr3", 1, 5, "+")})
+
+
+def _site_call():
+    from RelocaTE3.longread.model import Call, CallTier, Locus
+
+    return Call(
+        "call1", Locus("ref", "Chr3", 100, 100, "+"), CallTier.SPANNING, (),
+        "mPing", "+", 1.0, 1.0, 1.0, 3, 3, 0, 0, 0, 430, 0.95, 0.98, False,
+        ("c1",),
+    )  # fmt: skip
+
+
+def _site(**changes):
+    from RelocaTE3.longread.model import Placement, Site
+
+    fields = dict(
+        site_id="site1", call=_site_call(), breakpoint=103, tsd="TAA",
+        placement=Placement.CONSENSUS, consensus_length=436, insert_length=430,
+        families=("mPing",), split_from="", te_sequence="ACGTN",
+    )  # fmt: skip
+    fields.update(changes)
+    return Site(**fields)
+
+
+def test_placement_text_form_is_the_value():
+    from RelocaTE3.longread.model import Placement
+
+    assert [p.value for p in Placement] == [
+        "consensus", "single_read", "unplaced", "one_sided"]  # fmt: skip
+    for member in Placement:
+        assert str(member) == f"{member}" == member.value
+
+
+def test_site_accepts_valid_fields():
+    site = _site()
+    assert site.breakpoint == 103 and site.tsd == "TAA"
+    assert _site(tsd="", te_sequence="").tsd == ""
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"breakpoint": -1},
+        {"tsd": "TAx"},
+        {"tsd": "taa"},
+        {"consensus_length": -1},
+        {"insert_length": -1},
+        {"families": ("mPing", "")},
+        {"families": ("a,b",)},
+        {"te_sequence": "ACGU"},
+    ],
+    ids=lambda c: next(iter(c)),
+)
+def test_site_rejects_bad_fields(changes):
+    with pytest.raises(ValueError):
+        _site(**changes)

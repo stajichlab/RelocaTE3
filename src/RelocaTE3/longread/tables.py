@@ -2,14 +2,16 @@
 
 Each file is gzip text. Line 1 is the schema line, tab-separated:
 ``#relocate3:<schema>``, ``v<version>``, then ``key=value`` metadata
-(``read_type``, ``reference_id``). Line 2 is the column header; rows follow.
+(``read_type``, ``reference_id``, then any schema-specific keys). Line 2 is the column header; rows follow.
 A stage refuses a file of the wrong schema or version, or with a changed
 header, so stages cannot silently read each other's output.
 
 Schemas: ``lr-signatures`` (read evidence), ``lr-clusters`` (candidate
 sites), ``lr-te-hits`` (TE-library alignments of signature sequences, with
 a ``.`` row for a signature with no hit) and ``lr-calls`` (insertion calls;
-``filter`` is ``PASS`` or the comma-joined failed checks).
+``filter`` is ``PASS`` or the comma-joined failed checks) and ``lr-sites``
+(placed insertions: the call columns, then breakpoint, TSD and placement;
+metadata ``consensus_engine``).
 
 Writes go to ``<path>.partial`` and are renamed on success; on any error the
 partial file is removed. An existing ``<path>`` is never overwritten.
@@ -21,13 +23,13 @@ from __future__ import annotations
 
 import gzip
 import os
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TextIO, TypeVar
 
 from RelocaTE3.longread.model import (
-    Call, CallTier, ClipSide, Cluster, FilterReason, Locus, ReadType,
-    Signature, SignatureKind, TeHit,
+    Call, CallTier, ClipSide, Cluster, FilterReason, Locus, Placement,
+    ReadType, Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 
 T = TypeVar("T")
@@ -36,6 +38,7 @@ SIGNATURE_SCHEMA = "lr-signatures"
 CLUSTER_SCHEMA = "lr-clusters"
 TE_HIT_SCHEMA = "lr-te-hits"
 CALL_SCHEMA = "lr-calls"
+SITE_SCHEMA = "lr-sites"
 VERSION = 1
 _MAGIC = "#relocate3:"
 _META_KEYS = ("read_type", "reference_id")
@@ -61,7 +64,12 @@ CALL_COLUMNS = (
     "n_clip_right", "median_insert_length", "median_te_coverage",
     "median_identity", "nested", "cluster_ids",
 )  # fmt: skip
+SITE_COLUMNS = (
+    "site_id", *CALL_COLUMNS, "breakpoint", "tsd", "tsd_length", "placement",
+    "consensus_length", "insert_length", "families", "split_from",
+)  # fmt: skip
 PASS = "PASS"
+EMPTY = "."  # written for an empty tsd, families or split_from
 
 
 def _join_line(fields: Sequence[object]) -> str:
@@ -82,7 +90,17 @@ def _write_table(
     to_fields: Callable[[T], Sequence[object]],
     read_type: ReadType,
     reference_id: str,
+    extra_meta: Mapping[str, str] | None = None,
 ) -> int:
+    meta_fields = [f"read_type={read_type}", f"reference_id={reference_id}"]
+    for key, value in (extra_meta or {}).items():
+        if not key or any(c in key for c in "\t\n\r="):
+            raise ValueError(f"bad metadata key {key!r}")
+        if key in _META_KEYS or key in ("schema", "version"):
+            raise ValueError(f"metadata key {key!r} is reserved")
+        if not value or any(c in value for c in "\t\n\r"):
+            raise ValueError(f"bad metadata value for {key}: {value!r}")
+        meta_fields.append(f"{key}={value}")
     out = Path(path)
     if out.exists():
         raise FileExistsError(f"output exists, not overwriting: {out}")
@@ -90,10 +108,8 @@ def _write_table(
     n = 0
     try:
         with gzip.open(partial, "wt", encoding="utf-8", newline="") as fh:
-            fh.write(_join_line((
-                f"{_MAGIC}{schema}", f"v{VERSION}",
-                f"read_type={read_type}", f"reference_id={reference_id}",
-            )))  # fmt: skip
+            fh.write(_join_line((f"{_MAGIC}{schema}", f"v{VERSION}",
+                                 *meta_fields)))  # fmt: skip
             fh.write(_join_line(columns))
             for item in items:
                 fh.write(_join_line(to_fields(item)))
@@ -112,10 +128,11 @@ def _read_table(
     schema: str,
     columns: tuple[str, ...],
     from_fields: Callable[[list[str]], T],
+    required_meta: tuple[str, ...] = (),
 ) -> tuple[dict[str, str], Iterator[T]]:
     fh = gzip.open(path, "rt", encoding="utf-8")
     try:
-        meta = _parse_schema_line(fh.readline(), schema, path)
+        meta = _parse_schema_line(fh.readline(), schema, path, required_meta)
         header = tuple(fh.readline().rstrip("\n").split("\t"))
         if header != columns:
             raise ValueError(
@@ -128,7 +145,9 @@ def _read_table(
     return meta, _iter_rows(fh, path, len(columns), from_fields)
 
 
-def _parse_schema_line(line: str, schema: str, path: object) -> dict[str, str]:
+def _parse_schema_line(
+    line: str, schema: str, path: object, required_meta: tuple[str, ...] = ()
+) -> dict[str, str]:
     parts = line.rstrip("\n").split("\t")
     if not parts[0].startswith(_MAGIC):
         raise ValueError(f"{path}: not a relocate3 table (no schema line)")
@@ -146,7 +165,7 @@ def _parse_schema_line(line: str, schema: str, path: object) -> dict[str, str]:
         if not sep:
             raise ValueError(f"{path}: bad schema metadata {item!r}")
         meta[key] = value
-    missing = [k for k in _META_KEYS if k not in meta]
+    missing = [k for k in (*_META_KEYS, *required_meta) if k not in meta]
     if missing:
         raise ValueError(f"{path}: schema line lacks metadata {missing}")
     return meta
@@ -525,3 +544,99 @@ def read_calls(
             ``yes``/``no`` or an unknown filter reason).
     """
     return _read_table(path, CALL_SCHEMA, CALL_COLUMNS, _call_from)
+
+
+def _site_fields(s: Site) -> tuple[object, ...]:
+    for family in s.families:
+        _check_list_item(family, f"site {s.site_id} families item")
+    if EMPTY in s.families or s.split_from == EMPTY:
+        raise ValueError(f"site {s.site_id}: {EMPTY!r} is reserved for empty")
+    return (
+        s.site_id, *_call_fields(s.call), s.breakpoint, s.tsd or EMPTY,
+        len(s.tsd), s.placement, s.consensus_length, s.insert_length,
+        ",".join(s.families) or EMPTY, s.split_from or EMPTY,
+    )  # fmt: skip
+
+
+def _site_from(f: list[str]) -> Site:
+    n = len(CALL_COLUMNS)
+    rest = f[1 + n :]
+    tsd = "" if rest[1] == EMPTY else rest[1]
+    if int(rest[2]) != len(tsd):
+        raise ValueError(f"tsd_length {rest[2]} does not match tsd {rest[1]!r}")
+    return Site(
+        site_id=f[0],
+        call=_call_from(f[1 : 1 + n]),
+        breakpoint=int(rest[0]),
+        tsd=tsd,
+        placement=Placement(rest[3]),
+        consensus_length=int(rest[4]),
+        insert_length=int(rest[5]),
+        families=() if rest[6] == EMPTY else tuple(rest[6].split(",")),
+        split_from="" if rest[7] == EMPTY else rest[7],
+        te_sequence="",
+    )
+
+
+def write_sites(
+    path: str | os.PathLike[str],
+    sites: Iterable[Site],
+    *,
+    read_type: ReadType,
+    reference_id: str,
+    consensus_engine: str,
+) -> int:
+    """Write sites to a new ``lr-sites`` v1 TSV.gz file.
+
+    Each row is ``site_id``, the site's call in ``lr-calls`` columns
+    (``position`` is the call's position), then ``breakpoint``, ``tsd``,
+    ``tsd_length``, ``placement``, ``consensus_length``, ``insert_length``,
+    ``families`` (comma-joined) and ``split_from``. An empty ``tsd``,
+    ``families`` or ``split_from`` is written as ``.``. ``te_sequence`` is
+    not written.
+
+    Args:
+        path: Output path; must not exist.
+        sites: Sites to write, consumed once.
+        read_type: Read technology, recorded in the schema line.
+        reference_id: Reference identifier, recorded in the schema line.
+        consensus_engine: Consensus tool used, recorded in the schema line.
+
+    Returns:
+        Number of rows written.
+
+    Raises:
+        FileExistsError: If ``path`` already exists.
+        ValueError: If a field is None or contains a tab or newline, a list
+            item is empty or contains a comma, a family or ``split_from`` is
+            ``.``, or ``consensus_engine`` is empty or has a tab or newline.
+    """
+    return _write_table(path, SITE_SCHEMA, SITE_COLUMNS, sites, _site_fields,
+                        read_type, reference_id,
+                        {"consensus_engine": consensus_engine})  # fmt: skip
+
+
+def read_sites(
+    path: str | os.PathLike[str],
+) -> tuple[dict[str, str], Iterator[Site]]:
+    """Read an ``lr-sites`` v1 TSV.gz file.
+
+    The schema line and header are checked before returning; rows are
+    streamed by the returned iterator. ``te_sequence`` is not stored, so it
+    reads back as ``""``.
+
+    Args:
+        path: Input path.
+
+    Returns:
+        The metadata (``schema``, ``version``, ``read_type``,
+        ``reference_id``, ``consensus_engine``) and an iterator over the
+        sites.
+
+    Raises:
+        ValueError: On a wrong schema, unknown version, changed header or
+            missing ``consensus_engine``; the iterator raises it, naming the
+            line, on a row with the wrong field count or a bad value.
+    """
+    return _read_table(path, SITE_SCHEMA, SITE_COLUMNS, _site_from,
+                       ("consensus_engine",))  # fmt: skip

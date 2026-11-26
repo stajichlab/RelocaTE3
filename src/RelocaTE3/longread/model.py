@@ -1,4 +1,4 @@
-"""Long-read data model (milestones L2 and L3).
+"""Long-read data model (milestones L2, L3 and L4).
 
 Rules from the long-read proposal ("Designing for multiple references"):
 every position names its reference (:class:`Locus`); evidence is separated
@@ -10,7 +10,9 @@ Coordinates are 0-based half-open; an insertion at ``pos`` has
 L2 types (:class:`PlacementRecord`, :class:`Signature`, :class:`Cluster`)
 describe read evidence; L3 types (:class:`TeHit`, :class:`Call`, with
 :class:`CallTier` and :class:`FilterReason`) describe TE annotation of that
-evidence and the insertion calls made from it.
+evidence and the insertion calls made from it; the L4 type :class:`Site`
+(with :class:`Placement`) is a call placed at an exact breakpoint with its
+TSD.
 """
 
 from __future__ import annotations
@@ -340,3 +342,72 @@ class Call:
     def passed(self) -> bool:
         """True when no filter failed."""
         return not self.filters
+
+
+class Placement(str, Enum):
+    """How a site's breakpoint was found.
+
+    ``CONSENSUS`` from a multi-read consensus, ``SINGLE_READ`` from one read,
+    ``ONE_SIDED`` from one junction only; ``UNPLACED`` keeps the call's
+    position.
+    """
+
+    CONSENSUS = "consensus"
+    SINGLE_READ = "single_read"
+    UNPLACED = "unplaced"
+    ONE_SIDED = "one_sided"
+
+    def __str__(self) -> str:
+        """Return the value, so text output is the same on every Python."""
+        return self.value
+
+    def __format__(self, spec: str) -> str:
+        """Format the value, so f-strings write it on every Python."""
+        return format(self.value, spec)
+
+
+_DNA = frozenset("ACGTN")
+
+
+@dataclass(frozen=True)
+class Site:
+    """A placed TE insertion: an L3 call refined by its consensus.
+
+    ``breakpoint`` is the 0-based insertion point (TSD =
+    reference[breakpoint - len(tsd) : breakpoint]); for an unplaced site it is
+    the call's position. ``families`` is the ordered list of TE families in
+    the insert (one item unless nested). ``split_from`` names the original
+    call when a composite insert was split, else "". ``te_sequence`` is the
+    consensus TE sequence (written to FASTA, not to the table).
+    """
+
+    site_id: str
+    call: Call
+    breakpoint: int
+    tsd: str
+    placement: Placement
+    consensus_length: int
+    insert_length: int
+    families: tuple[str, ...]
+    split_from: str
+    te_sequence: str
+
+    def __post_init__(self) -> None:
+        """Reject negative positions or lengths, non-ACGTN bases, bad families."""
+        if self.breakpoint < 0:
+            raise ValueError(f"site {self.site_id}: negative breakpoint "
+                             f"{self.breakpoint}")  # fmt: skip
+        if self.consensus_length < 0 or self.insert_length < 0:
+            raise ValueError(
+                f"site {self.site_id}: negative length (consensus "
+                f"{self.consensus_length}, insert {self.insert_length})"
+            )
+        for name in ("tsd", "te_sequence"):
+            bad = set(getattr(self, name)) - _DNA
+            if bad:
+                raise ValueError(f"site {self.site_id}: {name} has non-ACGTN "
+                                 f"bases {sorted(bad)}")  # fmt: skip
+        for family in self.families:
+            if not family or "," in family:
+                raise ValueError(f"site {self.site_id}: family must be "
+                                 f"non-empty and comma-free: {family!r}")  # fmt: skip
