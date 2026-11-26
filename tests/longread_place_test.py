@@ -234,13 +234,30 @@ def test_te_span() -> None:
     assert te_span([], 1000) is None
 
 
-def test_te_span_ignores_flank_hits_and_clips_to_insert() -> None:
+def test_te_span_ignores_flank_only_hits_but_keeps_full_extent() -> None:
     # Hits only in a flank (0-180, 820-1000, and 100-200 which ends where
-    # the insert starts) are ignored; hits reaching into a flank are clipped.
+    # the insert starts) are ignored. Hits overlapping the insert keep
+    # their full extent: the aligner may put the insertion a few bases off
+    # the true junction, so the TE can run past the nominal flank boundary.
     flank_only = [_hit("old", 0, 180), _hit("old", 820, 1000), _hit("old", 100, 200)]
     assert te_span(flank_only, 1000) is None
     assert te_span([*flank_only, _hit("A", 150, 300), _hit("A", 700, 900)],
-                   1000) == (200, 800)  # fmt: skip
+                   1000) == (150, 900)  # fmt: skip
+
+
+def test_te_past_nominal_right_flank_still_trims(ref: str) -> None:
+    # Real HiFi case (mPing, 3 bp TSD): consensus 834 bp, the TE hit is
+    # 205-635, one base past cons_len - FLANK = 634. The right piece aligns
+    # q 100-300, i.e. consensus 634-834, from t P-4; the TE ends at 635, so
+    # the right start moves forward 1 to P-3 and the TSD is ref[P-3:P].
+    span = te_span([_hit("mPing", 205, 635, qlen=834)], 834)
+    assert span == (205, 635)
+    left = JunctionHit("Chr3", 0, 205, 300, P - 205, P, "+", 60)
+    right = _right(100, P - 4)
+    assert breakpoint_and_tsd(left, right, 834, span, _window(ref), OFF) == (
+        P,
+        ref[P - 3 : P],
+    )
 
 
 def test_insert_hits_keeps_only_hits_overlapping_the_insert() -> None:

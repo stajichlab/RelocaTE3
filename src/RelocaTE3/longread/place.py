@@ -26,7 +26,10 @@ platform; plans/2026-11-26-long-read-l4-plan.md):
    the consensus that overlap the insert ``[flank, cons_len - flank)``
    count (a library TE already in the reference next to the site lies in a
    flank and must not); the span is ``(min query_start, max query_end)``
-   of those hits, clipped to the insert.
+   of those hits, not clipped: the read aligner may put the insertion a few
+   bases off the true junction, so the TE can run past the nominal flank
+   boundary, and clipping it there lost 1-2 bp of trimming (HiFi exact
+   TSDs were 149 of 196 clipped, 187 unclipped, on the panel).
 6. Geometry (:func:`breakpoint_and_tsd`): the breakpoint is the left hit's
    ``t_end``; the right side starts at the right hit's ``t_start``.
    Alignments overshoot into the TE when its end bases match the flanking
@@ -212,14 +215,13 @@ def te_span(
         flank: Flank length on each side.
 
     Returns:
-        ``(min query_start, max query_end)`` over :func:`insert_hits`,
-        clipped to ``[flank, cons_len - flank]``; None without such hits.
+        ``(min query_start, max query_end)`` over :func:`insert_hits`
+        (not clipped); None without such hits.
     """
     real = insert_hits(hits, cons_len, flank)
     if not real:
         return None
-    return (max(flank, min(h.query_start for h in real)),
-            min(cons_len - flank, max(h.query_end for h in real)))  # fmt: skip
+    return min(h.query_start for h in real), max(h.query_end for h in real)
 
 
 def breakpoint_and_tsd(
