@@ -9,15 +9,21 @@ breakpoint and TSD is worked out by hand, not taken from the code.
 from __future__ import annotations
 
 import random
+import shutil
+from collections.abc import Sequence
+from pathlib import Path
 
+import pysam
 import pytest
 
 from RelocaTE3.longread.model import (
-    NO_HIT, ClipSide, Locus, Signature, SignatureKind, TeHit,
+    NO_HIT, Call, CallTier, ClipSide, Cluster, Locus, Placement, Signature,
+    SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
     FLANK, JUNCTION_INSERT, MAX_READS, WINDOW, JunctionHit, breakpoint_and_tsd,
-    junction_pieces, pick_junction, spanning_segments, te_span,
+    families_in_order, junction_pieces, pick_junction, place_calls,
+    spanning_segments, te_span,
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams
 
@@ -252,3 +258,164 @@ def test_spanning_segments_smaller_flank_keeps_inner_bases() -> None:
     )  # fmt: skip
     assert spanning_segments([sig], flank=2) == ["CCGGTT"]
     assert spanning_segments([sig], flank=5) == []
+
+
+# --- place_calls (real minimap2) -------------------------------------------------
+
+needs_minimap2 = pytest.mark.skipif(
+    shutil.which("minimap2") is None, reason="minimap2 not on PATH"
+)
+
+GP = 10_000  # true insertion point on the synthetic genome
+TSD5 = 5
+
+
+def _sub(seq: str, rate: float, rng: random.Random) -> str:
+    """Substitute each base with probability ``rate``."""
+    return "".join(
+        rng.choice([b for b in BASES if b != c]) if rng.random() < rate else c
+        for c in seq
+    )
+
+
+@pytest.fixture(scope="module")
+def world(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    rng = random.Random(23)
+    genome = _rand(20_000, rng)
+    te = _rand(1000, rng)
+    d = tmp_path_factory.mktemp("place")
+    gfa = d / "genome.fa"
+    gfa.write_text(">Chr3\n" + "\n".join(genome[i : i + 60]
+                                        for i in range(0, len(genome), 60)) + "\n")  # fmt: skip
+    pysam.faidx(str(gfa))
+    lib = d / "te.fa"
+    lib.write_text(f">synTE\n{te}\n")
+    return {"genome": genome, "te": te, "gfa": gfa, "lib": lib, "dir": d}
+
+
+def _read_sig(world: dict, sid: str, read: str, rng: random.Random,
+              lf: int = 200) -> Signature:  # fmt: skip
+    g = world["genome"]
+    insert = _sub(world["te"] + g[GP - TSD5 : GP], 0.01, rng)
+    return Signature(
+        signature_id=sid, kind=SignatureKind.INS,
+        locus=Locus("ref", "Chr3", GP - 7, GP - 7, "+"), insert_length=len(insert),
+        clip_side=ClipSide.NONE, read_id=read, query_start=0, query_end=0,
+        mapq=60, sequence=insert, left_flank=g[GP - lf : GP],
+        right_flank=g[GP : GP + 200],
+    )  # fmt: skip
+
+
+def _clip_sig(world: dict, sid: str, read: str) -> Signature:
+    g = world["genome"]
+    return Signature(
+        signature_id=sid, kind=SignatureKind.CLIP,
+        locus=Locus("ref", "Chr3", GP, GP, "+"), insert_length=500,
+        clip_side=ClipSide.RIGHT, read_id=read, query_start=0, query_end=0,
+        mapq=60, sequence=world["te"][:500], left_flank=g[GP - 200 : GP],
+        right_flank="",
+    )  # fmt: skip
+
+
+def _cluster(cid: str, sigs: Sequence[Signature], pos: int) -> Cluster:
+    return Cluster(cid, Locus("ref", "Chr3", pos, pos, "+"), len(sigs), 0, 0, 0, 0,
+                   (), tuple(s.signature_id for s in sigs))  # fmt: skip
+
+
+def _call(cid: str, cluster_ids: Sequence[str], pos: int,
+          tier: CallTier = CallTier.SPANNING, family: str = "synTE") -> Call:  # fmt: skip
+    return Call(
+        call_id=cid, locus=Locus("ref", "Chr3", pos, pos, "+"), tier=tier,
+        filters=(), family=family, te_strand="+" if family != NO_HIT else ".",
+        family_fraction=1.0, strand_fraction=1.0, te_read_fraction=1.0,
+        n_reads=4, n_ins=4, n_split_ins=0, n_clip_left=0, n_clip_right=0,
+        median_insert_length=1005, median_te_coverage=0.99,
+        median_identity=0.99, nested=False, cluster_ids=tuple(cluster_ids),
+    )  # fmt: skip
+
+
+def _run(world: dict, calls, clusters, sigs, stats=None) -> list[Site]:
+    return place_calls(
+        calls, {c.cluster_id: c for c in clusters},
+        {s.signature_id: s for s in sigs}, world["gfa"], world["lib"],
+        engine="spoa", threads=1, workdir=world["dir"], stats=stats,
+    )  # fmt: skip
+
+
+@needs_minimap2
+def test_place_calls_consensus(world: dict) -> None:
+    rng = random.Random(5)
+    sigs = [_read_sig(world, f"s{i}", f"r{i}", rng) for i in range(4)]
+    stats: dict[str, int] = {}
+    sites = _run(world, [_call("ref:Chr3:9993", ["k1"], GP - 7)],
+                 [_cluster("k1", sigs, GP - 7)], sigs, stats)  # fmt: skip
+    assert len(sites) == 1
+    s = sites[0]
+    assert s.placement is Placement.CONSENSUS
+    assert s.breakpoint == GP
+    assert s.tsd == world["genome"][GP - TSD5 : GP].upper()
+    assert s.families == ("synTE",)
+    assert s.site_id == f"ref:Chr3:{GP}"
+    assert s.split_from == ""
+    assert s.call.call_id == "ref:Chr3:9993"
+    # consensus = 200 + TE (1000) + TSD (5) + 200 when the reads agree.
+    assert s.consensus_length == 1405
+    assert s.insert_length == 1005
+    assert abs(len(s.te_sequence) - 1000) <= 5
+    assert stats == {"calls": 1, "consensus": 1, "single_read": 0, "unplaced": 0,
+                     "junction_unaligned": 0}  # fmt: skip
+    assert not list(world["dir"].glob(".lr-place.*"))
+
+
+@needs_minimap2
+def test_place_calls_single_read(world: dict) -> None:
+    sig = _read_sig(world, "s1", "r1", random.Random(9))
+    sites = _run(world, [_call("c1", ["k1"], GP - 7)], [_cluster("k1", [sig], GP)],
+                 [sig])  # fmt: skip
+    assert [(s.placement, s.breakpoint) for s in sites] == [(Placement.SINGLE_READ, GP)]
+
+
+@needs_minimap2
+def test_place_calls_unplaced(world: dict) -> None:
+    rng = random.Random(3)
+    short = [_read_sig(world, f"s{i}", f"r{i}", rng, lf=150) for i in range(3)]
+    clips = [_clip_sig(world, f"c{i}", f"q{i}") for i in range(3)]
+    calls = [_call("a", ["k1"], GP - 7),
+             _call("b", ["k2"], GP + 40, tier=CallTier.CLIP_ONLY, family=NO_HIT)]  # fmt: skip
+    clusters = [_cluster("k1", short, GP - 7), _cluster("k2", clips, GP + 40)]
+    stats: dict[str, int] = {}
+    sites = _run(world, calls, clusters, short + clips, stats)
+    by_call = {s.call.call_id: s for s in sites}
+    a, b = by_call["a"], by_call["b"]
+    assert (a.placement, a.breakpoint, a.tsd, a.te_sequence, a.consensus_length,
+            a.insert_length, a.families) == (Placement.UNPLACED, GP - 7, "", "",
+                                             0, 0, ("synTE",))  # fmt: skip
+    assert (b.placement, b.breakpoint, b.families) == (Placement.UNPLACED, GP + 40, ())
+    assert [s.call.call_id for s in sites] == ["a", "b"]
+    assert stats == {"calls": 2, "consensus": 0, "single_read": 0, "unplaced": 2,
+                     "junction_unaligned": 0}  # fmt: skip
+
+
+def test_place_calls_ids_order_and_missing(tmp_path: Path) -> None:
+    # Only unplaced calls: no minimap2 and no genome reads are needed.
+    gfa, lib = tmp_path / "g.fa", tmp_path / "te.fa"
+    gfa.write_text(">Chr3\nACGT\n")
+    lib.write_text(">synTE\nACGT\n")
+    w = {"gfa": gfa, "lib": lib, "dir": tmp_path}
+    calls = [_call("z", [], 500), _call("y", [], 100), _call("x", [], 500)]
+    sites = _run(w, calls, [], [])
+    assert [(s.site_id, s.call.call_id) for s in sites] == [
+        ("ref:Chr3:100", "y"), ("ref:Chr3:500", "x"), ("ref:Chr3:500.1", "z"),
+    ]  # fmt: skip
+    with pytest.raises(ValueError, match="'k9'"):
+        _run(w, [_call("a", ["k9"], 5)], [], [])
+    with pytest.raises(ValueError, match="'s9'"):
+        _run(w, [_call("a", ["k1"], 5)], [Cluster("k1", Locus("ref", "Chr3", 5, 5, "+"),
+             1, 1, 0, 0, 0, (5,), ("s9",))], [])  # fmt: skip
+
+
+def test_families_in_order_merges_consecutive_runs() -> None:
+    hits = [_hit("A", 0, 100), _hit("A", 90, 300), _hit("B", 300, 500),
+            _hit("A", 500, 700)]  # fmt: skip
+    assert families_in_order(list(reversed(hits))) == ("A", "B", "A")
+    assert families_in_order([_hit(NO_HIT, 0, 0)]) == ()
