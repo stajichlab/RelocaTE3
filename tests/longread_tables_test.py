@@ -409,3 +409,18 @@ def test_extra_meta_rejects_reserved_key(tmp_path, key):
                             tables._site_fields, ReadType.ONT, REF,
                             {key: "x"})  # fmt: skip
     assert not path.exists()
+
+
+def test_duplicate_filter_written_last_and_round_trips(tmp_path):
+    path = tmp_path / "sites.tsv.gz"
+    call = Call(**{**_calls()[0].__dict__,
+                   "filters": (FilterReason.NO_TE_HIT, FilterReason.DUPLICATE)})  # fmt: skip
+    site = Site("site1", call, 103, "TAA", Placement.CONSENSUS, 436, 430,
+                ("mPing",), "", "")  # fmt: skip
+    write_sites(path, [site], read_type=ReadType.HIFI, reference_id=REF,
+                consensus_engine="spoa")  # fmt: skip
+    with gzip.open(path, "rt") as fh:
+        row = fh.read().split("\n")[2].split("\t")
+    assert row[SITE_COLUMNS.index("filter")] == "no_te_hit,duplicate"
+    _, rows = read_sites(path)
+    assert list(rows) == [site]

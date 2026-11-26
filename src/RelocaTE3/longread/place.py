@@ -73,6 +73,16 @@ Run (:func:`place_calls`):
 11. Sites are ordered by ``(reference_id, sequence_id, breakpoint,
     call_id)``; ``site_id`` is ``{reference_id}:{sequence_id}:{breakpoint}``
     with ``.1``, ``.2`` ... on repeats in that order. ``split_from`` is "".
+12. Duplicates (:func:`dedup_sites`, run last): PASS sites on the same
+    ``(reference_id, sequence_id)`` with the same family (the first of
+    ``families``, else the call family) are visited in ``(breakpoint,
+    site_id)`` order; a site within ``merge_window`` bp (inclusive) of the
+    group's kept site is the same insertion. The one with more reads
+    (``call.n_reads``) is kept; ties go to a placed site (``CONSENSUS`` or
+    ``SINGLE_READ``) over ``UNPLACED``/``ONE_SIDED``, then to the smaller
+    ``site_id`` (string order). The other gets ``FilterReason.DUPLICATE``
+    added to its call's filters and the kept one is compared on. Sites
+    that are not PASS are never touched. Order and ``site_id`` stay.
 """
 
 from __future__ import annotations
@@ -91,8 +101,8 @@ from RelocaTE3.longread.annotate import (
 )  # fmt: skip
 from RelocaTE3.longread.consensus import consensus
 from RelocaTE3.longread.model import (
-    NO_HIT, Call, CallTier, Cluster, Placement, Signature, SignatureKind, Site,
-    TeHit,
+    NO_HIT, Call, CallTier, Cluster, FilterReason, Placement, Signature,
+    SignatureKind, Site, TeHit,
 )  # fmt: skip
 
 FLANK = 200  # equals SignatureParams().flank
@@ -327,6 +337,56 @@ def families_in_order(hits: Sequence[TeHit]) -> tuple[str, ...]:
     return tuple(out)
 
 
+_PLACED = (Placement.CONSENSUS, Placement.SINGLE_READ)
+
+
+def dedup_sites(sites: Sequence[Site], merge_window: int) -> list[Site]:
+    """Mark PASS sites that repeat a nearby same-family site (rule 12).
+
+    Args:
+        sites: Sites with their ``site_id`` set, in any order.
+        merge_window: Largest breakpoint distance (bp, inclusive) between
+            two sites of one insertion.
+
+    Returns:
+        ``sites`` in the same order; each dropped site's call has
+        ``FilterReason.DUPLICATE`` appended to its filters.
+
+    Raises:
+        ValueError: If ``merge_window`` is negative.
+    """
+    if merge_window < 0:
+        raise ValueError(f"merge_window must be at least 0, got {merge_window}")
+
+    def family(s: Site) -> str:
+        return s.families[0] if s.families else s.call.family
+
+    def rank(s: Site) -> tuple[int, int, str]:
+        return (-s.call.n_reads, 0 if s.placement in _PLACED else 1, s.site_id)
+
+    order = sorted((i for i, s in enumerate(sites) if s.call.passed),
+                   key=lambda i: (sites[i].breakpoint, sites[i].site_id))  # fmt: skip
+    kept: dict[tuple[str, str, str], int] = {}
+    dropped: set[int] = set()
+    for i in order:
+        s = sites[i]
+        key = (*s.call.locus.key, family(s))
+        k = kept.get(key)
+        if k is None or s.breakpoint - sites[k].breakpoint > merge_window:
+            kept[key] = i
+        elif rank(s) < rank(sites[k]):
+            dropped.add(k)
+            kept[key] = i
+        else:
+            dropped.add(i)
+    out = list(sites)
+    for i in dropped:
+        call = out[i].call
+        out[i] = replace(out[i], call=replace(
+            call, filters=(*call.filters, FilterReason.DUPLICATE)))  # fmt: skip
+    return out
+
+
 def _junction_hits(paf: Path) -> dict[str, list[JunctionHit]]:
     by_name: dict[str, list[JunctionHit]] = {}
     with paf.open() as fh:
@@ -381,9 +441,10 @@ def place_calls(
     engine: str,
     threads: int,
     workdir: Path,
+    merge_window: int,
     stats: dict[str, int] | None = None,
 ) -> list[Site]:
-    """Place every call at an exact breakpoint with its TSD (rules 7-11).
+    """Place every call at an exact breakpoint with its TSD (rules 7-12).
 
     Temporary files live in a hidden directory under ``workdir`` that is
     removed on success and on failure. minimap2 runs only when at least one
@@ -399,21 +460,24 @@ def place_calls(
         engine: Resolved consensus engine (``"abpoa"`` or ``"spoa"``).
         threads: minimap2 threads; at least 1.
         workdir: Existing directory for the temporary files.
+        merge_window: Duplicate window (rule 12); the caller passes the
+            read type's cluster window unless told otherwise.
         stats: If given, filled with ``calls``, ``consensus``,
             ``single_read``, ``unplaced`` (these three sum to ``calls``),
             ``junction_unaligned`` and ``junction_inconsistent`` (calls
             with a consensus left unplaced, rule 9), ``te_unannotated`` and
-            ``tsd_ambiguous`` (placed sites, rule 10).
+            ``tsd_ambiguous`` (placed sites, rule 10) and ``duplicate``
+            (sites marked by rule 12).
 
     Returns:
-        One site per call, ordered by rule 11.
+        One site per call, ordered by rule 11, duplicates marked (rule 12).
 
     Raises:
         FileNotFoundError: If ``genome`` or ``te_library`` is not a file or
             ``workdir`` is not a directory.
         ValueError: If a call names a missing cluster or a cluster a missing
-            signature, a ``call_id`` contains whitespace, or ``threads`` is
-            below 1.
+            signature, a ``call_id`` contains whitespace, ``threads`` is
+            below 1 or ``merge_window`` is negative.
         RuntimeError: If minimap2 is not on PATH (checked only when needed)
             or exits non-zero (the message names the command and holds the
             last lines of its stderr).
@@ -426,6 +490,8 @@ def place_calls(
         raise FileNotFoundError(f"workdir is not a directory: {workdir}")
     if threads < 1:
         raise ValueError(f"threads must be at least 1, got {threads}")
+    if merge_window < 0:
+        raise ValueError(f"merge_window must be at least 0, got {merge_window}")
 
     calls = sorted(calls, key=lambda c: c.call_id)
     kinds: dict[str, Placement] = {}
@@ -485,7 +551,7 @@ def place_calls(
 
     counts = {"calls": len(calls), "consensus": 0, "single_read": 0, "unplaced": 0,
               "junction_unaligned": 0, "junction_inconsistent": 0,
-              "te_unannotated": 0, "tsd_ambiguous": 0}  # fmt: skip
+              "te_unannotated": 0, "tsd_ambiguous": 0, "duplicate": 0}  # fmt: skip
     sites: list[Site] = []
     fasta = pysam.FastaFile(str(genome)) if cons else None
     try:
@@ -527,6 +593,8 @@ def place_calls(
         n = used.get(base, 0)
         used[base] = n + 1
         out.append(replace(site, site_id=base if n == 0 else f"{base}.{n}"))
+    out = dedup_sites(out, merge_window)
+    counts["duplicate"] = sum(FilterReason.DUPLICATE in s.call.filters for s in out)
     if stats is not None:
         stats.update(counts)
     return out

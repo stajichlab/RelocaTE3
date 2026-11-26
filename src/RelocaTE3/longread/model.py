@@ -246,6 +246,7 @@ class FilterReason(str, Enum):
     FAMILY_DISCORDANT = "family_discordant"
     LOW_SUPPORT = "low_support"
     LOW_TE_FRACTION = "low_te_fraction"
+    DUPLICATE = "duplicate"  # set at placement (lr-sites), never by lr-call
 
     def __str__(self) -> str:
         """Return the value, so text output is the same on every Python."""

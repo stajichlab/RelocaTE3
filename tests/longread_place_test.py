@@ -18,12 +18,12 @@ import pytest
 
 import RelocaTE3.longread.place as place_mod
 from RelocaTE3.longread.model import (
-    NO_HIT, Call, CallTier, ClipSide, Cluster, Locus, Placement, Signature,
-    SignatureKind, Site, TeHit,
+    NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Locus, Placement,
+    Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
     FLANK, JUNCTION_INSERT, MAX_READS, MAX_TSD, WINDOW, JunctionHit,
-    breakpoint_and_tsd, families_in_order, insert_hits, junction_pieces,
+    breakpoint_and_tsd, dedup_sites, families_in_order, insert_hits, junction_pieces,
     pick_junction, place_calls, spanning_segments, te_span,
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams
@@ -389,8 +389,9 @@ needs_minimap2 = pytest.mark.skipif(
 GP = 10_000  # true insertion point on the synthetic genome
 ZERO_STATS = {"calls": 0, "consensus": 0, "single_read": 0, "unplaced": 0,
               "junction_unaligned": 0, "junction_inconsistent": 0,
-              "te_unannotated": 0, "tsd_ambiguous": 0}  # fmt: skip
+              "te_unannotated": 0, "tsd_ambiguous": 0, "duplicate": 0}  # fmt: skip
 TSD5 = 5
+MERGE = 50  # merge window passed to place_calls (HiFi / ONT-HQ cluster window)
 
 
 def _sub(seq: str, rate: float, rng: random.Random) -> str:
@@ -464,7 +465,8 @@ def _run(world: dict, calls, clusters, sigs, stats=None, lib=None) -> list[Site]
     return place_calls(
         calls, {c.cluster_id: c for c in clusters},
         {s.signature_id: s for s in sigs}, world["gfa"], lib or world["lib"],
-        engine="spoa", threads=1, workdir=world["dir"], stats=stats,
+        engine="spoa", threads=1, workdir=world["dir"], merge_window=MERGE,
+        stats=stats,
     )  # fmt: skip
 
 
@@ -574,7 +576,8 @@ def _place_one(d: Path, genome: str, lib_text: str, sigs: list[Signature],
     cl = _cluster("k1", sigs, pos)
     sites = place_calls([_call("c1", ["k1"], pos)], {"k1": cl},
                         {s.signature_id: s for s in sigs}, gfa, lib, engine="spoa",
-                        threads=1, workdir=d, stats=stats)  # fmt: skip
+                        threads=1, workdir=d, merge_window=MERGE,
+                        stats=stats)  # fmt: skip
     assert len(sites) == 1
     return sites[0]
 
@@ -700,3 +703,121 @@ def test_temp_dir_removed_after_minimap2_failure(
     with pytest.raises(RuntimeError, match="fake"):
         _run(w, [_call("c1", ["k1"], GP)], [_cluster("k1", sigs, GP)], sigs)
     assert not list(tmp_path.glob(".lr-place.*"))
+
+
+@needs_minimap2
+def test_place_calls_marks_duplicate_sites(world: dict) -> None:
+    # Two calls from the same reads place at the same breakpoint with the
+    # same reads: the tie goes to the smaller site_id ("ref:Chr3:10000"
+    # over "ref:Chr3:10000.1", i.e. call c1 over c2).
+    rng = random.Random(5)
+    sigs = [_read_sig(world, f"s{i}", f"r{i}", rng) for i in range(3)]
+    stats: dict[str, int] = {}
+    sites = _run(world, [_call("c2", ["k1"], GP), _call("c1", ["k1"], GP)],
+                 [_cluster("k1", sigs, GP)], sigs, stats)  # fmt: skip
+    assert [(s.site_id, s.call.call_id, s.call.filters) for s in sites] == [
+        (f"ref:Chr3:{GP}", "c1", ()),
+        (f"ref:Chr3:{GP}.1", "c2", (FilterReason.DUPLICATE,)),
+    ]  # fmt: skip
+    assert stats["duplicate"] == 1
+
+
+# --- dedup_sites -----------------------------------------------------------------
+
+
+def _dsite(sid: str, bp: int, family: str = "A", n_reads: int = 4,
+           placement: Placement = Placement.CONSENSUS, seq: str = "Chr3",
+           ref_id: str = "ref", filters: tuple = (),
+           families: tuple | None = None) -> Site:  # fmt: skip
+    call = Call(
+        call_id=f"call_{sid}", locus=Locus(ref_id, seq, bp, bp, "+"),
+        tier=CallTier.SPANNING, filters=filters, family=family, te_strand="+",
+        family_fraction=1.0, strand_fraction=1.0, te_read_fraction=1.0,
+        n_reads=n_reads, n_ins=n_reads, n_split_ins=0, n_clip_left=0,
+        n_clip_right=0, median_insert_length=500, median_te_coverage=0.99,
+        median_identity=0.99, nested=False, cluster_ids=("k",),
+    )  # fmt: skip
+    fams = (family,) if families is None else families
+    return Site(sid, call, bp, "", placement, 0, 0, fams, "", "")
+
+
+def _dups(sites: list[Site]) -> list[str]:
+    return [s.site_id for s in sites if FilterReason.DUPLICATE in s.call.filters]
+
+
+def test_dedup_keeps_site_with_more_reads() -> None:
+    a, b = _dsite("a", 100, n_reads=3), _dsite("b", 130, n_reads=5)
+    out = dedup_sites([a, b], 50)
+    assert _dups(out) == ["a"]
+    assert out[0].call.filters == (FilterReason.DUPLICATE,)
+    assert out[0].call.call_id == "call_a"  # only filters change
+    assert out[1] == b
+    assert _dups(dedup_sites([_dsite("a", 100, n_reads=6), b], 50)) == ["b"]
+
+
+def test_dedup_window_is_inclusive() -> None:
+    assert _dups(dedup_sites([_dsite("a", 100), _dsite("b", 150)], 50)) == ["b"]
+    assert _dups(dedup_sites([_dsite("a", 100), _dsite("b", 151)], 50)) == []
+
+
+def test_dedup_tie_prefers_placed_then_smaller_site_id() -> None:
+    unplaced = _dsite("a", 100, placement=Placement.UNPLACED)
+    one_sided = _dsite("b", 110, placement=Placement.ONE_SIDED)
+    placed = _dsite("c", 120, placement=Placement.SINGLE_READ)
+    assert _dups(dedup_sites([unplaced, placed], 50)) == ["a"]
+    assert _dups(dedup_sites([one_sided, placed], 50)) == ["b"]
+    # Same reads, both placed (CONSENSUS and SINGLE_READ rank equal):
+    # smaller site_id wins.
+    cons = _dsite("d", 90, placement=Placement.CONSENSUS)
+    assert _dups(dedup_sites([cons, placed], 50)) == ["d"]
+    assert _dups(dedup_sites([_dsite("z", 90), _dsite("y", 120)], 50)) == ["z"]
+
+
+def test_dedup_chains_compare_against_kept_site() -> None:
+    # 140 loses to 100; 180 is 80 bp from the kept 100, so it stays.
+    out = dedup_sites([_dsite("a", 100, n_reads=5), _dsite("b", 140, n_reads=3),
+                       _dsite("c", 180, n_reads=2)], 50)  # fmt: skip
+    assert _dups(out) == ["b"]
+    # 140 beats 100 and becomes the kept site; 185 is 45 bp from it.
+    out = dedup_sites([_dsite("a", 100, n_reads=2), _dsite("b", 140, n_reads=5),
+                       _dsite("c", 185, n_reads=3)], 50)  # fmt: skip
+    assert _dups(out) == ["a", "c"]
+
+
+def test_dedup_processes_in_breakpoint_order_and_keeps_input_order() -> None:
+    sites = [_dsite("c", 185, n_reads=3), _dsite("a", 100, n_reads=2),
+             _dsite("b", 140, n_reads=5)]  # fmt: skip
+    out = dedup_sites(sites, 50)
+    assert [s.site_id for s in out] == ["c", "a", "b"]
+    assert _dups(out) == ["c", "a"]
+
+
+def test_dedup_family_key_is_first_family_else_call_family() -> None:
+    assert _dups(dedup_sites([_dsite("a", 100, "A"), _dsite("b", 110, "B")],
+                             50)) == []  # fmt: skip
+    nested = _dsite("a", 100, "X", families=("A", "B"), n_reads=2)
+    assert _dups(dedup_sites([nested, _dsite("b", 110, "A")], 50)) == ["a"]
+    bare = _dsite("a", 100, "A", families=(), n_reads=2)
+    assert _dups(dedup_sites([bare, _dsite("b", 110, "A")], 50)) == ["a"]
+
+
+def test_dedup_keeps_sites_on_other_sequences() -> None:
+    assert _dups(dedup_sites([_dsite("a", 100), _dsite("b", 110, seq="Chr4")],
+                             50)) == []  # fmt: skip
+    assert _dups(dedup_sites([_dsite("a", 100), _dsite("b", 110, ref_id="alt")],
+                             50)) == []  # fmt: skip
+
+
+def test_dedup_leaves_filtered_sites_alone() -> None:
+    low = (FilterReason.LOW_SUPPORT,)
+    big = _dsite("a", 100, n_reads=9, filters=low)
+    small = _dsite("b", 110, n_reads=2)
+    out = dedup_sites([big, small], 50)
+    assert out == [big, small]
+    assert _dups(dedup_sites([_dsite("a", 100, filters=low),
+                              _dsite("b", 110, filters=low)], 50)) == []  # fmt: skip
+
+
+def test_dedup_rejects_negative_window() -> None:
+    with pytest.raises(ValueError, match="merge_window"):
+        dedup_sites([], -1)
