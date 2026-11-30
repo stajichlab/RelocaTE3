@@ -17,12 +17,12 @@ import pytest
 from RelocaTE3.cli import main
 from RelocaTE3.longread import cli as lr_cli
 from RelocaTE3.longread.model import (
-    NO_HIT, CallTier, ClipSide, Cluster, FilterReason, Locus, ReadType, Signature,
-    SignatureKind, TeHit,
+    NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Locus, Placement,
+    ReadType, Signature, SignatureKind, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.tables import (
-    read_calls, read_clusters, read_signatures, read_te_hits, write_clusters,
-    write_signatures, write_te_hits,
+    read_calls, read_clusters, read_signatures, read_sites, read_te_hits,
+    write_calls, write_clusters, write_signatures, write_te_hits,
 )  # fmt: skip
 from tests import longread_align_test
 from tests.longread_align_test import HAVE_TOOLS, INS_AT, _bam
@@ -48,7 +48,14 @@ def _read_meta_file(path: Path) -> dict[str, str]:
 # --- parser -----------------------------------------------------------------
 
 
-LR_COMMANDS = ["lr-align", "lr-signatures", "lr-cluster", "lr-annotate", "lr-call"]
+LR_COMMANDS = [
+    "lr-align",
+    "lr-signatures",
+    "lr-cluster",
+    "lr-annotate",
+    "lr-call",
+    "lr-place",
+]
 
 
 @pytest.mark.parametrize("command", LR_COMMANDS)
@@ -66,6 +73,10 @@ def test_top_level_help_lists_long_read_commands(
     out = capsys.readouterr().out
     for command in (*LR_COMMANDS, "run-all"):
         assert command in out
+    flat = " ".join(out.split())  # help text is wrapped
+    for n, _ in enumerate(LR_COMMANDS, start=1):
+        assert f"Long reads, {n}/6" in flat
+    assert "Long reads, 6/6: place calls exactly (consensus, breakpoint, TSD)" in flat
 
 
 def test_lr_align_rejects_reads_and_bam_together(
@@ -603,6 +614,181 @@ def test_end_to_end_five_stages(
     assert int(rows[3]["records_in"]) == n_sigs
     assert int(rows[3]["records_out"]) == len(hits)
     assert int(rows[4]["records_in"]) == int(rows[2]["records_out"])
+
+
+@needs_tools
+def test_end_to_end_six_stages(
+    lr_synthetic: tuple[Path, Path], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    fa, fq = lr_synthetic
+    reads = fq.read_text().split("\n")
+    fwd = reads[reads.index("@fwd") + 1]
+    insert = fwd[3_500:4_500]  # sample[10_000:11_000], the TE
+    lib = tmp_path / "lib.fa"
+    lib.write_text(f">synTE test insert\n{insert}\n")
+    out = tmp_path / "out"
+    so = ["--sample", "S", "-o", str(out)]
+    assert main(["lr-align", *so, "--genome", str(fa), "--read-type", "hifi",
+                 "--reads", str(fq)]) == 0  # fmt: skip
+    assert main(["lr-signatures", *so, "--bam", str(out / "S.lr.bam"),
+                 "--read-type", "hifi"]) == 0  # fmt: skip
+    sigs, clusters = out / "S.signatures.tsv.gz", out / "S.clusters.tsv.gz"
+    calls = out / "S.calls.tsv.gz"
+    assert main(["lr-cluster", *so, "--signatures", str(sigs)]) == 0
+    assert main(["lr-annotate", *so, "--signatures", str(sigs),
+                 "--te-library", str(lib)]) == 0  # fmt: skip
+    assert main(["lr-call", *so, "--clusters", str(clusters), "--signatures",
+                 str(sigs), "--te-hits", str(out / "S.te_hits.tsv.gz")]) == 0  # fmt: skip
+    assert main(["lr-place", *so, "--calls", str(calls), "--clusters", str(clusters),
+                 "--signatures", str(sigs), "--genome", str(fa), "--te-library",
+                 str(lib), "--consensus-engine", "spoa"]) == 0  # fmt: skip
+    meta, sites = read_sites(out / "S.sites.tsv.gz")
+    sites = list(sites)
+    assert meta["consensus_engine"] == "spoa" and meta["read_type"] == "hifi"
+    passed = [s for s in sites if s.call.passed]
+    assert len(passed) == 1, passed
+    site = passed[0]
+    # The synthetic sample is genome[:INS_AT] + insert + genome[INS_AT:]:
+    # no target-site duplication.
+    assert (site.placement, site.breakpoint, site.tsd) == (Placement.CONSENSUS,
+                                                           INS_AT, "")  # fmt: skip
+    assert site.families == ("synTE",)
+    assert site.site_id == f"ref:chr1:{INS_AT}"
+    fasta = (out / "S.te_insertions.fa").read_text()
+    assert fasta.count(">") == 1
+    header, *lines = fasta.splitlines()
+    assert header == (f">ref:chr1:{INS_AT} family=synTE tsd=. placement=consensus "
+                      f"call={site.call.call_id}")  # fmt: skip
+    assert all(len(x) <= 60 for x in lines)
+    assert abs(len("".join(lines)) - len(insert)) <= 5
+    rows = _timing(out)
+    assert rows[-1]["stage"] == "lr-place" and rows[-1]["status"] == "ok"
+    assert int(rows[-1]["records_in"]) == int(rows[-2]["records_out"])
+    assert int(rows[-1]["records_out"]) == len(sites)
+    assert "consensus engine: spoa" in caplog.text
+    assert "sites by placement:" in caplog.text
+
+
+# --- lr-place on hand-written tables ---------------------------------------------
+
+
+def _lr_call(call_id: str, pos: int, cluster_ids: tuple[str, ...]) -> Call:
+    return Call(
+        call_id=call_id, locus=Locus("ref", "chr1", pos, pos, "+"),
+        tier=CallTier.CLIP_ONLY, filters=(), family="synTE", te_strand="+",
+        family_fraction=1.0, strand_fraction=1.0, te_read_fraction=1.0,
+        n_reads=1, n_ins=0, n_split_ins=0, n_clip_left=0, n_clip_right=1,
+        median_insert_length=0, median_te_coverage=0.0, median_identity=0.95,
+        nested=False, cluster_ids=cluster_ids,
+    )  # fmt: skip
+
+
+def _place_tables(tmp_path: Path, *, calls_ref: str = "ref",
+                  calls_read_type: ReadType = ReadType.HIFI) -> list[str]:  # fmt: skip
+    """One clip-only call whose clip has a 1 bp flank: unplaced, no minimap2."""
+    clip = _clip("c1", "r9", 20_000)
+    paths = {k: tmp_path / f"in.{k}.tsv.gz" for k in ("calls", "clusters", "sigs")}
+    write_signatures(paths["sigs"], [clip], read_type=ReadType.HIFI,
+                     reference_id="ref")  # fmt: skip
+    write_clusters(paths["clusters"], [_cluster("k2", 20_000, [clip])],
+                   read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
+    write_calls(paths["calls"], [_lr_call("ref:chr1:20000", 20_000, ("k2",))],
+                read_type=calls_read_type, reference_id=calls_ref)  # fmt: skip
+    genome, lib = tmp_path / "g.fa", tmp_path / "te.fa"
+    genome.write_text(">chr1\n" + "ACGT" * 6000 + "\n")
+    lib.write_text(">synTE\nACGTACGT\n")
+    return ["--calls", str(paths["calls"]), "--clusters", str(paths["clusters"]),
+            "--signatures", str(paths["sigs"]), "--genome", str(genome),
+            "--te-library", str(lib), "--consensus-engine", "spoa"]  # fmt: skip
+
+
+def test_lr_place_on_hand_written_tables(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    out = tmp_path / "o"
+    assert main(["lr-place", "--sample", "S", "-o", str(out),
+                 *_place_tables(tmp_path)]) == 0  # fmt: skip
+    meta, sites = read_sites(out / "S.sites.tsv.gz")
+    sites = list(sites)
+    assert meta["consensus_engine"] == "spoa" and meta["reference_id"] == "ref"
+    assert [(s.site_id, s.placement, s.breakpoint) for s in sites] == [
+        ("ref:chr1:20000", Placement.UNPLACED, 20_000)]  # fmt: skip
+    assert (out / "S.te_insertions.fa").read_text() == ""
+    row = _timing(out)[0]
+    assert (row["stage"], row["status"], row["records_in"], row["records_out"]) == (
+        "lr-place", "ok", "1", "1")  # fmt: skip
+    assert "merge window 50 bp (default for hifi)" in caplog.text
+    assert "sites by placement: unplaced PASS 1" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        "S.sites.tsv.gz",
+        "S.te_insertions.fa",
+        "S.sites.tsv.gz.partial",
+        "S.te_insertions.fa.partial",
+    ],
+)
+def test_lr_place_refuses_existing_output(tmp_path: Path, existing: str) -> None:
+    out = tmp_path / "o"
+    out.mkdir()
+    (out / existing).write_bytes(b"old")
+    args = ["lr-place", "--sample", "S", "-o", str(out), *_place_tables(tmp_path)]
+    assert main(args) == 1
+    assert (out / existing).read_bytes() == b"old"
+    assert sorted(p.name for p in out.iterdir()) == sorted([existing, "timing.tsv"])
+    assert _timing(out)[0]["status"] == "FileExistsError"
+
+
+def test_lr_place_table_failure_removes_fasta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The FASTA is written first, the table last (it marks completion); a
+    # failed table write leaves neither.
+    seen: list[bool] = []
+
+    def boom(path, sites, **kw):
+        seen.append((out / "S.te_insertions.fa").exists())
+        raise RuntimeError("table boom")
+
+    out = tmp_path / "o"
+    monkeypatch.setattr(lr_cli, "write_sites", boom)
+    assert main(["lr-place", "--sample", "S", "-o", str(out),
+                 *_place_tables(tmp_path)]) == 1  # fmt: skip
+    assert seen == [True]
+    assert sorted(p.name for p in out.iterdir()) == ["timing.tsv"]
+
+
+def test_lr_place_threads_help_mentions_memory(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["lr-place", "--help"]) == 0
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "memory scales with --threads" in flat
+
+
+@pytest.mark.parametrize("bad", [{"calls_ref": "other"},
+                                 {"calls_read_type": ReadType.ONT}])  # fmt: skip
+def test_lr_place_rejects_mismatched_inputs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad: dict
+) -> None:
+    args = _place_tables(tmp_path, **bad)
+    rc = main(["lr-place", "--sample", "S", "-o", str(tmp_path / "o"), *args])
+    assert rc == 1
+    assert "differs between inputs" in caplog.text
+    assert not (tmp_path / "o" / "S.sites.tsv.gz").exists()
+
+
+@pytest.mark.parametrize("which", [1, 3, 5, 7, 9])
+def test_lr_place_missing_input_is_an_error(tmp_path: Path, which: int) -> None:
+    args = _place_tables(tmp_path)
+    args[which] = str(tmp_path / "nope")
+    out = tmp_path / "o"
+    assert main(["lr-place", "--sample", "S", "-o", str(out), *args]) == 1
+    assert _timing(out)[0]["status"] == "FileNotFoundError"
 
 
 # --- input checks -----------------------------------------------------------------

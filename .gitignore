@@ -188,11 +188,15 @@ scratchpad/
 work/
 .nf-test/
 
-# Small long-read test panel: symlink to the simulate_data build (docs/long-read-test-panel.md)
+# Small and short-read long-read test panels: symlinks to the simulate_data build (docs/long-read-test-panel.md)
 /tests/data/longread_small
+/tests/data/longread_short
 
 # Long-read L2 gate run outputs (validation/longread_l2/run_gate.slurm)
 /validation/longread_l2/output/
 
 # Long-read L3 gate run outputs (validation/longread_l3/run_gate.slurm)
 /validation/longread_l3/output/
+
+# Long-read L4 gate run outputs (validation/longread_l4/run_gate.slurm)
+/validation/longread_l4/output/

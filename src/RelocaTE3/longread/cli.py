@@ -1,4 +1,4 @@
-"""Long-read subcommands: lr-align, lr-signatures, lr-cluster, lr-annotate, lr-call.
+"""Long-read subcommands: lr-align, -signatures, -cluster, -annotate, -call, -place.
 
 Each stage reads the previous stage's file and writes one file into
 ``--outdir``, named after ``--sample``, and appends one row to
@@ -17,6 +17,14 @@ Each stage reads the previous stage's file and writes one file into
 - ``lr-call``: clusters + signatures + TE hits -> ``<sample>.calls.tsv.gz``.
   The three inputs must share read type and reference id, and every
   signature must have at least one TE-hit row.
+- ``lr-place``: calls + clusters + signatures + genome + TE library ->
+  ``<sample>.sites.tsv.gz`` (exact breakpoint, TSD and placement per call;
+  the resolved consensus engine in the schema line) and
+  ``<sample>.te_insertions.fa`` (the TE sequence of every site that has
+  one). The three tables must share read type and reference id; both
+  outputs and their ``.partial`` files are checked for before any work.
+  The FASTA is written first and the table last (it marks completion); a
+  failed table write removes the FASTA.
 
 The table outputs keep their input's read type and reference id.
 
@@ -43,13 +51,15 @@ from RelocaTE3.longread.call import (
     CallParams, SignatureFacts, SignatureTe, call_clusters, summarize_signature,
 )  # fmt: skip
 from RelocaTE3.longread.cluster import ClusterParams, cluster_signatures
+from RelocaTE3.longread.consensus import ENGINES, resolve_engine
 from RelocaTE3.longread.model import Reference, ReadType, TeHit
+from RelocaTE3.longread.place import place_calls, write_insert_fasta
 from RelocaTE3.longread.placements import iter_placements
 from RelocaTE3.longread.reference import LinearFastaReferenceSpace
 from RelocaTE3.longread.signatures import SignatureParams, collect_signatures
 from RelocaTE3.longread.tables import (
-    read_clusters, read_signatures, read_te_hits, write_calls, write_clusters,
-    write_signatures, write_te_hits,
+    read_calls, read_clusters, read_signatures, read_te_hits, write_calls,
+    write_clusters, write_signatures, write_sites, write_te_hits,
 )  # fmt: skip
 from RelocaTE3.longread.timing import StageCounts, stage_timer
 
@@ -430,6 +440,65 @@ def cmd_lr_call(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- lr-place ---------------------------------------------------------------
+
+
+def cmd_lr_place(args: argparse.Namespace) -> int:
+    """Place calls at exact breakpoints with TSDs; write sites and TE FASTA."""
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    out = outdir / f"{args.sample}.sites.tsv.gz"
+    fasta = outdir / f"{args.sample}.te_insertions.fa"
+    stats: dict[str, int] = {}
+    with stage_timer(outdir, "lr-place", args.sample) as counts:
+        call_path = _require_file(Path(args.calls), "calls file")
+        clu_path = _require_file(Path(args.clusters), "clusters file")
+        sig_path = _require_file(Path(args.signatures), "signatures file")
+        genome = _require_file(Path(args.genome), "genome FASTA")
+        library = _require_file(Path(args.te_library), "TE library FASTA")
+        _refuse_existing(out, fasta, Path(f"{out}.partial"),
+                         Path(f"{fasta}.partial"))  # fmt: skip
+        call_meta, calls = read_calls(call_path)
+        clu_meta, clusters = read_clusters(clu_path)
+        sig_meta, signatures = read_signatures(sig_path)
+        _check_same_origin([(call_path, call_meta), (clu_path, clu_meta),
+                            (sig_path, sig_meta)])  # fmt: skip
+        read_type = _read_type_of(call_meta, call_path)
+        window = args.merge_window
+        if window is None:
+            window = read_type.default_cluster_window
+            log.info("merge window %d bp (default for %s)", window, read_type)
+        else:
+            log.info("merge window %d bp (--merge-window)", window)
+        engine = resolve_engine(args.consensus_engine)
+        log.info("consensus engine: %s (requested %s)", engine,
+                 args.consensus_engine)  # fmt: skip
+        sites = place_calls(
+            _counted(calls, counts), {c.cluster_id: c for c in clusters},
+            {s.signature_id: s for s in signatures}, genome, library,
+            engine=engine, threads=args.threads, workdir=outdir,
+            merge_window=window, stats=stats,
+        )  # fmt: skip
+        # The FASTA first, the table last: the table marks completion.
+        n_fasta = write_insert_fasta(fasta, sites)
+        try:
+            counts.records_out = write_sites(
+                out, sites, read_type=read_type,
+                reference_id=call_meta["reference_id"], consensus_engine=engine,
+            )  # fmt: skip
+        except BaseException:
+            fasta.unlink(missing_ok=True)
+            raise
+    by_placement = Counter((str(s.placement), "PASS" if s.call.passed else "filtered")
+                           for s in sites)  # fmt: skip
+    log.info("placement stats: %s", stats)
+    log.info("sites by placement: %s",
+             ", ".join(f"{p} {f} {n}" for (p, f), n in sorted(by_placement.items())))  # fmt: skip
+    log.info("lr-place wrote %s (%d sites from %d calls) and %s (%d sequences)",
+             out, counts.records_out, counts.records_in, fasta, n_fasta)  # fmt: skip
+    return 0
+
+
 # --- parsers ----------------------------------------------------------------
 
 
@@ -548,8 +617,38 @@ def _menu_lr_call(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return parser
 
 
+def _menu_lr_place(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    _add_sample_outdir(parser)
+    parser.add_argument("--calls", required=True,
+                        help="Calls file from lr-call")  # fmt: skip
+    parser.add_argument("--clusters", required=True,
+                        help="Clusters file the calls were made from")  # fmt: skip
+    parser.add_argument("--signatures", required=True,
+                        help="Signatures file the clusters were made from")  # fmt: skip
+    parser.add_argument("--genome", required=True,
+                        help="Reference genome FASTA the reads were aligned to")  # fmt: skip
+    parser.add_argument("--te-library", required=True,
+                        help="TE library FASTA; a hit's family is the first "
+                        "word of the header")  # fmt: skip
+    parser.add_argument("--consensus-engine", choices=ENGINES, default="auto",
+                        help="Consensus tool: abpoa, spoa, or auto (abpoa when "
+                        "it runs on this CPU, else spoa). abpoa and spoa can "
+                        "give different sites; pin the engine for "
+                        "reproducible runs across machines")  # fmt: skip
+    parser.add_argument("--merge-window", type=int, default=None,
+                        help="Largest breakpoint distance (bp) between two "
+                        "same-family sites of one insertion (default: the "
+                        "read type's cluster window)")  # fmt: skip
+    parser.add_argument("--threads", type=int, default=1,
+                        help="Threads for minimap2 and consensus worker "
+                        "processes; peak memory scales with --threads (each "
+                        "spoa/abPOA worker holds its own matrices)")  # fmt: skip
+    parser.set_defaults(func=cmd_lr_place)
+    return parser
+
+
 def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
-    """Add the lr-align, lr-signatures, lr-cluster, lr-annotate and lr-call subcommands."""
+    """Add the lr-align, -signatures, -cluster, -annotate, -call and -place commands."""
     # Function-local to avoid a circular import (RelocaTE3.cli imports this
     # module); _add_common_args stays private because RelocaTE3/cli.py is not
     # edited beyond registering these commands.
@@ -557,36 +656,45 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
 
     menus = [
         (_menu_lr_align, "lr-align",
-         "Long reads, 1/5: align reads (or link a BAM/CRAM) to the genome",
+         "Long reads, 1/6: align reads (or link a BAM/CRAM) to the genome",
          "Align long reads with minimap2 (preset from --read-type) into a "
          "sorted, indexed <outdir>/<sample>.lr.bam, or check an existing "
          "coordinate-sorted, indexed BAM/CRAM against --genome and symlink it "
          "(and its index) as <outdir>/<sample>.lr.bam or .lr.cram. Appends a "
          "row to <outdir>/timing.tsv."),
         (_menu_lr_signatures, "lr-signatures",
-         "Long reads, 2/5: extract insertion signatures from the alignment",
+         "Long reads, 2/6: extract insertion signatures from the alignment",
          "Turn primary and supplementary alignments into insertion signatures "
          "(CIGAR insertions, split-read gaps, long soft clips) in "
          "<outdir>/<sample>.signatures.tsv.gz. Appends a row to "
          "<outdir>/timing.tsv."),
         (_menu_lr_cluster, "lr-cluster",
-         "Long reads, 3/5: cluster signatures into candidate insertion sites",
+         "Long reads, 3/6: cluster signatures into candidate insertion sites",
          "Cluster the signatures of one sample into candidate insertion sites "
          "in <outdir>/<sample>.clusters.tsv.gz, keeping the input's read type "
          "and reference id. Appends a row to <outdir>/timing.tsv."),
         (_menu_lr_annotate, "lr-annotate",
-         "Long reads, 4/5: annotate signatures against the TE library",
+         "Long reads, 4/6: annotate signatures against the TE library",
          "Align every signature's sequence to the TE library with one "
          "minimap2 run and write all hits (one no-hit row for a signature "
          "without a hit) to <outdir>/<sample>.te_hits.tsv.gz, keeping the "
          "input's read type and reference id. Appends a row to "
          "<outdir>/timing.tsv."),
         (_menu_lr_call, "lr-call",
-         "Long reads, 5/5: call TE insertion sites from clusters",
+         "Long reads, 5/6: call TE insertion sites from clusters",
          "Merge same-family clusters, vote the family and strand, and filter "
          "the calls into <outdir>/<sample>.calls.tsv.gz (PASS or the failed "
          "checks). The clusters, signatures and TE hits must share read "
          "type and reference id. Appends a row to <outdir>/timing.tsv."),
+        (_menu_lr_place, "lr-place",
+         "Long reads, 6/6: place calls exactly (consensus, breakpoint, TSD)",
+         "Build a consensus of each call's reads, align its junctions to the "
+         "genome and its sequence to the TE library, and write the exact "
+         "breakpoint, TSD and placement of every call to "
+         "<outdir>/<sample>.sites.tsv.gz and the TE sequences to "
+         "<outdir>/<sample>.te_insertions.fa. The calls, clusters and "
+         "signatures must share read type and reference id. Appends a row to "
+         "<outdir>/timing.tsv."),
     ]  # fmt: skip
     for menu, name, help, description in menus:
         parser = subparsers.add_parser(

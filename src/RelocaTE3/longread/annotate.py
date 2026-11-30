@@ -88,9 +88,37 @@ def _hit_order(h: TeHit) -> tuple[int, int, str, int, int, str]:
             h.te_strand)  # fmt: skip
 
 
-def _tail(path: Path) -> str:
+def stderr_tail(path: Path) -> str:
+    """Return the last lines of a captured stderr file.
+
+    Args:
+        path: File holding a tool's stderr.
+
+    Returns:
+        Its last ``20`` lines, newline-joined.
+    """
     lines = path.read_text(errors="replace").splitlines()
     return "\n".join(lines[-_STDERR_TAIL:])
+
+
+def run_minimap2(cmd: list[str], out: Path, err: Path) -> None:
+    """Run minimap2 with stdout to ``out`` and stderr to ``err``.
+
+    Args:
+        cmd: Full command (``"minimap2"`` first).
+        out: File for stdout (PAF).
+        err: File for stderr.
+
+    Raises:
+        RuntimeError: If minimap2 exits non-zero; the message names the
+            command and holds the last lines of its stderr.
+    """
+    with out.open("wb") as fh, err.open("wb") as errfh:
+        rc = subprocess.run(cmd, stdout=fh, stderr=errfh).returncode
+    if rc != 0:
+        raise RuntimeError(
+            f"minimap2 failed (exit {rc}): {' '.join(cmd)}\n{stderr_tail(err)}"
+        )
 
 
 def annotate_signatures(
@@ -168,13 +196,7 @@ def annotate_signatures(
                     fh.write(f">{sid}\n{seq}\n")
             paf = tmpdir / "hits.paf"
             err = tmpdir / "minimap2.err"
-            cmd = te_minimap2_command(library, fasta, threads)
-            with paf.open("wb") as out, err.open("wb") as errfh:
-                rc = subprocess.run(cmd, stdout=out, stderr=errfh).returncode
-            if rc != 0:
-                raise RuntimeError(
-                    f"minimap2 failed (exit {rc}): {' '.join(cmd)}\n{_tail(err)}"
-                )
+            run_minimap2(te_minimap2_command(library, fasta, threads), paf, err)
             with paf.open() as fh:
                 for line in fh:
                     if not line.strip():
