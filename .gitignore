@@ -201,3 +201,6 @@ work/
 
 # Long-read L4 gate run outputs (validation/longread_l4/run_gate.slurm)
 /validation/longread_l4/output/
+
+# Long-read L5 gate run outputs (validation/longread_l5/run_gate.slurm)
+/validation/longread_l5/output/
