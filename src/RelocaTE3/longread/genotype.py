@@ -5,14 +5,19 @@ Per site, alt reads (the call's reads) are weighed against ref reads
 fraction gets a 95% Wilson interval (:func:`wilson_interval`) and the class
 comes from a binomial likelihood (:func:`classify`). Long reads have no
 RelocaTE2 counterpart, so this is new logic; class names match the
-short-read ``characterize`` step.
+short-read ``characterize`` step. :func:`genotype_sites` runs both over a
+BAM/CRAM for a list of sites.
 """
 
 from __future__ import annotations
 
 import math
+import os
+from collections.abc import Mapping, Sequence
 
 import pysam
+
+from RelocaTE3.longread.model import GENOTYPES, Cluster, Genotype, Site
 
 REF_FLANK = 100
 MIN_MAPQ = 20
@@ -162,3 +167,113 @@ def is_ref_read(
             pos += length
             seen_ref = True
     return True
+
+
+def _alt_reads(site: Site, clusters: Mapping[str, Cluster],
+               signature_reads: Mapping[str, str]) -> set[str]:  # fmt: skip
+    """Distinct read ids of the signatures of the site's call clusters."""
+    reads: set[str] = set()
+    for cid in site.call.cluster_ids:
+        if cid not in clusters:
+            raise ValueError(f"site {site.site_id}: unknown cluster {cid!r}")
+        for sid in clusters[cid].signature_ids:
+            if sid not in signature_reads:
+                raise ValueError(f"site {site.site_id}: cluster {cid!r} has "
+                                 f"unknown signature {sid!r}")  # fmt: skip
+            reads.add(signature_reads[sid])
+    return reads
+
+
+def genotype_sites(
+    sites: Sequence[Site],
+    clusters: Mapping[str, Cluster],
+    signature_reads: Mapping[str, str],
+    bam: str | os.PathLike[str],
+    *,
+    reference_fasta: str | os.PathLike[str] | None = None,
+    flank: int = REF_FLANK,
+    min_mapq: int = MIN_MAPQ,
+    min_indel: int = MIN_INDEL,
+    min_clip: int = MIN_CLIP,
+    error_rate: float = ERROR_RATE,
+    somatic_max: float = SOMATIC_MAX,
+    min_depth: int = MIN_DEPTH,
+    stats: dict[str, int] | None = None,
+) -> list[Genotype]:
+    """Genotype every site from its alt reads and the BAM/CRAM's ref reads.
+
+    Alt reads are the distinct read ids of the signatures of the site's call
+    clusters. Ref reads are the distinct query names of alignments fetched
+    from ``[bp - flank, bp + flank]`` on the call's sequence that pass
+    :func:`is_ref_read` and are not alt reads. Sites are fetched in
+    ``(reference_id, sequence_id, breakpoint)`` order from one open file;
+    the result keeps the input order. AF = alt / (alt + ref), 0.0 at depth
+    0, with :func:`wilson_interval`; the class is :func:`classify` of
+    ``(alt, alt + ref)``.
+
+    Args:
+        sites: Sites to genotype.
+        clusters: Cluster id -> cluster, for at least the sites' clusters.
+        signature_reads: Signature id -> read id, for at least the clusters'
+            signatures (a map of read ids, not whole signatures, keeps the
+            sequences out of memory).
+        bam: Coordinate-sorted, indexed BAM/CRAM of the sample.
+        reference_fasta: Reference FASTA; needed to read a CRAM.
+        flank: Half-width of the ref-read window.
+        min_mapq: Lowest MAPQ of a ref read.
+        min_indel: Shortest indel that disqualifies a ref read.
+        min_clip: Shortest soft clip that disqualifies a ref read.
+        error_rate: Per-read error rate for :func:`classify`.
+        somatic_max: Highest somatic allele fraction for :func:`classify`.
+        min_depth: Fewest reads to classify; below it the class is ``other``.
+        stats: If given, filled with ``sites``, ``depth_zero`` and a count
+            per genotype class.
+
+    Returns:
+        One genotype per site, in the input order.
+
+    Raises:
+        ValueError: If a site names a cluster missing from ``clusters``, a
+            cluster names a signature missing from ``signature_reads``, or a
+            site's sequence is not in the alignment file.
+    """
+    alts = [_alt_reads(s, clusters, signature_reads) for s in sites]
+    order = sorted(range(len(sites)), key=lambda i: (
+        sites[i].call.locus.reference_id, sites[i].call.locus.sequence_id,
+        sites[i].breakpoint))  # fmt: skip
+    refs = [0] * len(sites)
+    ref_fasta = None if reference_fasta is None else str(reference_fasta)
+    with pysam.AlignmentFile(str(bam), reference_filename=ref_fasta) as fh:
+        for i in order:
+            site = sites[i]
+            seq, bp = site.call.locus.sequence_id, site.breakpoint
+            if seq not in fh.references:
+                raise ValueError(f"site {site.site_id}: sequence {seq!r} is not "
+                                 f"in {bam}")  # fmt: skip
+            names = {
+                aln.query_name
+                for aln in fh.fetch(seq, max(0, bp - flank), bp + flank)
+                if aln.query_name not in alts[i]
+                and is_ref_read(aln, bp, flank=flank, min_mapq=min_mapq,
+                                min_indel=min_indel, min_clip=min_clip)
+            }  # fmt: skip
+            refs[i] = len(names)
+    counts = dict.fromkeys(("sites", "depth_zero", *GENOTYPES), 0)
+    genotypes = []
+    for site, alt_set, ref in zip(sites, alts, refs):
+        alt = len(alt_set)
+        depth = alt + ref
+        low, high = wilson_interval(alt, depth)
+        cls, margin = classify(alt, depth, error_rate=error_rate,
+                               somatic_max=somatic_max, min_depth=min_depth)  # fmt: skip
+        genotypes.append(Genotype(
+            site=site, alt_reads=alt, ref_reads=ref,
+            allele_fraction=alt / depth if depth else 0.0, af_low=low,
+            af_high=high, genotype=cls, genotype_lr=margin,
+        ))  # fmt: skip
+        counts["sites"] += 1
+        counts["depth_zero"] += depth == 0
+        counts[cls] += 1
+    if stats is not None:
+        stats.update(counts)
+    return genotypes

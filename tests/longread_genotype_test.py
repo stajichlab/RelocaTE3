@@ -5,10 +5,17 @@ Expected values are worked by hand (natural logs, 4 dp) in the comments.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pysam
 import pytest
 
-from RelocaTE3.longread.genotype import classify, is_ref_read, wilson_interval
+from RelocaTE3.longread.genotype import (
+    classify, genotype_sites, is_ref_read, wilson_interval,
+)  # fmt: skip
+from RelocaTE3.longread.model import (
+    Call, CallTier, Cluster, Locus, Placement, Site,
+)  # fmt: skip
 
 # --- wilson_interval -------------------------------------------------------
 # z = 1.96, z^2 = 3.8416, n = 10: z^2/n = 0.38416, denominator d = 1.38416.
@@ -200,3 +207,139 @@ def test_supplementary_is_ref():
 
 def test_unmapped_is_not_ref():
     assert not is_ref_read(_aln(9000, [(M, 2000)], flag=4), BP)
+
+
+# --- genotype_sites ----------------------------------------------------------
+# A sorted, indexed BAM on the same 20 kb Chr3 with a site at bp 10000:
+#   r1..r9  cross [9900, 10100] as reference (r1 also has a crossing
+#           supplementary: one read, counted once)          -> 9 ref reads
+#   s1      ends at 10050, s2 starts at 9950 (end short)    -> not ref
+#   q1      crosses with MAPQ 5                             -> not ref
+#   a1, a2  alt reads that also cross as reference          -> not ref (alt)
+#   a3..a6  alt reads with a 500 bp insertion at 10000      -> not ref
+# Alt reads: cluster k1 has signatures g1..g4 (reads a1..a4), k2 has g5..g7
+# (reads a4, a5, a6): 6 distinct reads.
+# AF = 6 / 15 = 0.4. Wilson, n = 15: z^2/n = 0.256107, d = 1.256107;
+#   centre = (0.4 + 0.128053) / d = 0.420389;
+#   half = 1.96 * sqrt(0.24/15 + 3.8416/900) / d
+#        = 1.96 * sqrt(0.0202684) / d = 1.96 * 0.142367 / d = 0.222146
+#   -> (0.1982, 0.6425).
+# classify(6, 15), e = 0.02: het 15*-0.693147 = -10.3972; somatic p =
+#   min(0.4, 0.35) = 0.35: 6*-1.049822 + 9*-0.430783 = -6.2989 - 3.8770
+#   = -10.1760; hom 6*-0.020203 + 9*-3.912023 = -35.3294; absent
+#   6*-3.912023 + 9*-0.020203 = -23.6539 -> somatic_insertion, margin
+#   -10.1760 - -10.3972 = 0.2212.
+# A second site at bp 3000 has no reads and no signatures: depth 0 -> other.
+
+
+def _write_bam(path: Path) -> Path:
+    reads = [
+        *[(f"r{i}", 9000, [(M, 2000)], 60, 0) for i in range(1, 10)],
+        ("r1", 9500, [(M, 1000)], 60, 2048),
+        ("s1", 9000, [(M, 1050)], 60, 0),
+        ("s2", 9950, [(M, 1000)], 60, 0),
+        ("q1", 9000, [(M, 2000)], 5, 0),
+        ("a1", 9000, [(M, 2000)], 60, 0),
+        ("a2", 9000, [(M, 2000)], 60, 0),
+        *[(f"a{i}", 9000, [(M, 1000), (I, 500), (M, 1000)], 60, 0)
+          for i in range(3, 7)],
+    ]  # fmt: skip
+    reads.sort(key=lambda r: r[1])  # coordinate order (stable)
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        for name, start, cigar, mapq, flag in reads:
+            a = _aln(start, cigar, mapq=mapq, flag=flag)
+            a.query_name = name
+            fh.write(a)
+    pysam.index(str(path))
+    return path
+
+
+def _site(site_id: str, bp: int, cluster_ids: tuple[str, ...]) -> Site:
+    call = Call(
+        call_id=site_id, locus=Locus("ref", "Chr3", bp, bp, "+"),
+        tier=CallTier.SPANNING, filters=(), family="synTE", te_strand="+",
+        family_fraction=1.0, strand_fraction=1.0, te_read_fraction=1.0,
+        n_reads=6, n_ins=6, n_split_ins=0, n_clip_left=0, n_clip_right=0,
+        median_insert_length=500, median_te_coverage=1.0,
+        median_identity=0.95, nested=False, cluster_ids=cluster_ids,
+    )  # fmt: skip
+    return Site(
+        site_id=site_id, call=call, breakpoint=bp, tsd="",
+        placement=Placement.CONSENSUS, consensus_length=500,
+        insert_length=500, families=("synTE",), split_from="", te_sequence="",
+    )  # fmt: skip
+
+
+def _cluster(cid: str, bp: int, sig_ids: tuple[str, ...]) -> Cluster:
+    return Cluster(
+        cluster_id=cid, locus=Locus("ref", "Chr3", bp, bp, "+"),
+        n_reads=len(sig_ids), n_ins=len(sig_ids), n_split_ins=0,
+        n_clip_left=0, n_clip_right=0, insert_lengths=(500,) * len(sig_ids),
+        signature_ids=sig_ids,
+    )  # fmt: skip
+
+
+CLUSTERS = {
+    "k1": _cluster("k1", BP, ("g1", "g2", "g3", "g4")),
+    "k2": _cluster("k2", BP, ("g5", "g6", "g7")),
+    "k0": _cluster("k0", 3000, ()),
+}
+SIGNATURE_READS = {"g1": "a1", "g2": "a2", "g3": "a3", "g4": "a4",
+                   "g5": "a4", "g6": "a5", "g7": "a6"}  # fmt: skip
+
+
+def test_genotype_sites_counts_alt_and_ref_reads(tmp_path: Path) -> None:
+    bam = _write_bam(tmp_path / "x.bam")
+    # Input order is kept: the bp-10000 site first, the bp-3000 site second.
+    sites = [_site("ref:Chr3:10000", BP, ("k1", "k2")),
+             _site("ref:Chr3:3000", 3000, ("k0",))]  # fmt: skip
+    stats: dict[str, int] = {}
+    g, empty = genotype_sites(sites, CLUSTERS, SIGNATURE_READS, bam, stats=stats)
+    assert g.site is sites[0] and empty.site is sites[1]
+    assert (g.alt_reads, g.ref_reads) == (6, 9)
+    assert g.allele_fraction == pytest.approx(0.4)
+    assert (round(g.af_low, 4), round(g.af_high, 4)) == (0.1982, 0.6425)
+    assert g.genotype == "somatic_insertion"
+    assert round(g.genotype_lr, 4) == 0.2212
+    assert (empty.alt_reads, empty.ref_reads, empty.allele_fraction) == (0, 0, 0.0)
+    assert (empty.af_low, empty.af_high) == (0.0, 0.0)
+    assert (empty.genotype, empty.genotype_lr) == ("other", 0.0)
+    assert stats == {"sites": 2, "depth_zero": 1, "homozygous": 0,
+                     "heterozygous": 0, "somatic_insertion": 1, "other": 1}  # fmt: skip
+
+
+def test_genotype_sites_thresholds_are_passed_on(tmp_path: Path) -> None:
+    bam = _write_bam(tmp_path / "x.bam")
+    site = _site("ref:Chr3:10000", BP, ("k1", "k2"))
+    # MAPQ 5 accepted: q1 becomes a ref read (10). min_depth 20 > 16 -> other.
+    (g,) = genotype_sites([site], CLUSTERS, SIGNATURE_READS, bam, min_mapq=5,
+                          min_depth=20)  # fmt: skip
+    assert (g.alt_reads, g.ref_reads, g.genotype) == (6, 10, "other")
+
+
+def test_genotype_sites_missing_signature_is_an_error(tmp_path: Path) -> None:
+    bam = _write_bam(tmp_path / "x.bam")
+    reads = {k: v for k, v in SIGNATURE_READS.items() if k != "g6"}
+    with pytest.raises(ValueError, match="'g6'"):
+        genotype_sites([_site("s", BP, ("k1", "k2"))], CLUSTERS, reads, bam)
+
+
+def test_genotype_sites_missing_cluster_is_an_error(tmp_path: Path) -> None:
+    bam = _write_bam(tmp_path / "x.bam")
+    with pytest.raises(ValueError, match="'k9'"):
+        genotype_sites([_site("s", BP, ("k9",))], CLUSTERS, SIGNATURE_READS, bam)
+
+
+def test_genotype_sites_unknown_sequence_is_an_error(tmp_path: Path) -> None:
+    bam = _write_bam(tmp_path / "x.bam")
+    site = _site("s", BP, ("k0",))
+    site = Site(
+        **{
+            **site.__dict__,
+            "call": Call(
+                **{**site.call.__dict__, "locus": Locus("ref", "chrX", BP, BP, "+")}
+            ),
+        }
+    )
+    with pytest.raises(ValueError, match="chrX"):
+        genotype_sites([site], CLUSTERS, SIGNATURE_READS, bam)
