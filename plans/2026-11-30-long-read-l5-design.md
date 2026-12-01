@@ -57,9 +57,11 @@ imported, not edited.
    the gate run checks them against the panel's 50% heterozygous and
    10/20/40% somatic sites. At 30x a 40% somatic site is hard to tell from
    heterozygous, which is why somatic class accuracy is reported only.
-5. **Truth AF** in the scorer comes from the toolkit's record per event
-   (check whether a somatic fraction is of reads or of cells carrying a
-   heterozygous insertion).
+5. **Truth AF** in the scorer is the toolkit's `expected_vaf` per event.
+   Checked 2026-11-30 in `te_benchmark_panel.py`: homozygous 1.0,
+   heterozygous 0.5, somatic = cellular fraction / 2 (heterozygous in the
+   clone), i.e. somatic 10/20/40% -> 0.05/0.10/0.20 of reads; at 30x about
+   1.5/3/6 alt reads (10% mostly below min support 2).
 6. **Filters** unchanged; filtered sites are genotyped; `lr-export` writes
    PASS sites only.
 
