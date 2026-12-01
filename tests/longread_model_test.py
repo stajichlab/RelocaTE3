@@ -186,3 +186,53 @@ def test_site_accepts_valid_fields():
 def test_site_rejects_bad_fields(changes):
     with pytest.raises(ValueError):
         _site(**changes)
+
+
+def _genotype(**changes):
+    from RelocaTE3.longread.model import Genotype
+
+    fields = dict(site=_site(), alt_reads=15, ref_reads=15,
+                  allele_fraction=0.5, af_low=0.3315, af_high=0.6685,
+                  genotype="heterozygous", genotype_lr=4.5)  # fmt: skip
+    fields.update(changes)
+    return Genotype(**fields)
+
+
+def test_genotypes_tuple_lists_the_classes():
+    from RelocaTE3.longread.model import GENOTYPES
+
+    assert GENOTYPES == ("homozygous", "heterozygous", "somatic_insertion",
+                         "other")  # fmt: skip
+
+
+def test_genotype_accepts_valid_fields_and_is_frozen():
+    g = _genotype()
+    assert g.allele_fraction == 0.5
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        g.alt_reads = 3  # type: ignore[misc]
+
+
+def test_genotype_accepts_depth_zero():
+    g = _genotype(alt_reads=0, ref_reads=0, allele_fraction=0.0, af_low=0.0,
+                  af_high=0.0, genotype="other", genotype_lr=0.0)  # fmt: skip
+    assert g.alt_reads + g.ref_reads == 0
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"alt_reads": -1},
+        {"ref_reads": -1},
+        {"af_low": -0.1},
+        {"af_high": 1.1},
+        {"af_low": 0.6},  # above allele_fraction 0.5
+        {"af_high": 0.4},  # below allele_fraction 0.5
+        {"allele_fraction": 1.5, "af_high": 1.5},
+        {"genotype": "absent"},
+        {"genotype": ""},
+        {"genotype_lr": -0.5},
+    ],
+)
+def test_genotype_rejects_bad_fields(changes):
+    with pytest.raises(ValueError):
+        _genotype(**changes)

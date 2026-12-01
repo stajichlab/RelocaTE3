@@ -1,4 +1,4 @@
-"""Long-read data model (milestones L2, L3 and L4).
+"""Long-read data model (milestones L2 to L5).
 
 Rules from the long-read proposal ("Designing for multiple references"):
 every position names its reference (:class:`Locus`); evidence is separated
@@ -12,7 +12,8 @@ describe read evidence; L3 types (:class:`TeHit`, :class:`Call`, with
 :class:`CallTier` and :class:`FilterReason`) describe TE annotation of that
 evidence and the insertion calls made from it; the L4 type :class:`Site`
 (with :class:`Placement`) is a call placed at an exact breakpoint with its
-TSD.
+TSD; the L5 type :class:`Genotype` is a site with its alt/ref read counts,
+allele fraction and genotype class.
 """
 
 from __future__ import annotations
@@ -414,3 +415,47 @@ class Site:
             if not family or "," in family:
                 raise ValueError(f"site {self.site_id}: family must be "
                                  f"non-empty and comma-free: {family!r}")  # fmt: skip
+
+
+GENOTYPES = ("homozygous", "heterozygous", "somatic_insertion", "other")
+"""Genotype classes, in tie-break order (``other`` covers absent and low depth)."""
+
+
+@dataclass(frozen=True)
+class Genotype:
+    """A site's genotype: read counts, allele fraction and class.
+
+    ``alt_reads`` are the call's reads, ``ref_reads`` reads crossing the
+    empty site. ``allele_fraction`` = alt / (alt + ref) with the 95% Wilson
+    interval ``[af_low, af_high]``; all three are 0.0 when depth is 0.
+    ``genotype`` is one of :data:`GENOTYPES`; ``genotype_lr`` is the
+    natural-log likelihood margin of the class over the runner-up.
+    """
+
+    site: Site
+    alt_reads: int
+    ref_reads: int
+    allele_fraction: float
+    af_low: float
+    af_high: float
+    genotype: str
+    genotype_lr: float
+
+    def __post_init__(self) -> None:
+        """Reject negative counts, unordered fractions, unknown classes."""
+        sid = self.site.site_id
+        if self.alt_reads < 0 or self.ref_reads < 0:
+            raise ValueError(f"genotype {sid}: negative read count (alt "
+                             f"{self.alt_reads}, ref {self.ref_reads})")  # fmt: skip
+        if not (0.0 <= self.af_low <= self.allele_fraction <= self.af_high <= 1.0):
+            raise ValueError(
+                f"genotype {sid}: need 0 <= af_low <= allele_fraction <= "
+                f"af_high <= 1, got {self.af_low}, {self.allele_fraction}, "
+                f"{self.af_high}"
+            )
+        if self.genotype not in GENOTYPES:
+            raise ValueError(f"genotype {sid}: class {self.genotype!r} not in "
+                             f"{GENOTYPES}")  # fmt: skip
+        if not self.genotype_lr >= 0.0:  # also rejects NaN
+            raise ValueError(f"genotype {sid}: negative genotype_lr "
+                             f"{self.genotype_lr}")  # fmt: skip

@@ -1,4 +1,5 @@
-"""Long-read versioned TSV.gz tables: signatures, clusters, TE hits, calls."""
+"""Long-read versioned TSV.gz tables: signatures, clusters, TE hits, calls,
+sites and genotypes."""
 
 from __future__ import annotations
 
@@ -8,13 +9,14 @@ from pathlib import Path
 import pytest
 
 from RelocaTE3.longread.model import (
-    NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Locus, Placement,
-    ReadType, Signature, SignatureKind, Site, TeHit,
+    NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Genotype, Locus,
+    Placement, ReadType, Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.tables import (
-    CALL_COLUMNS, CLUSTER_COLUMNS, SIGNATURE_COLUMNS, SITE_COLUMNS, read_calls,
-    read_clusters, read_signatures, read_sites, read_te_hits, write_calls,
-    write_clusters, write_signatures, write_sites, write_te_hits,
+    CALL_COLUMNS, CLUSTER_COLUMNS, GENOTYPE_COLUMNS, SIGNATURE_COLUMNS,
+    SITE_COLUMNS, read_calls, read_clusters, read_genotypes, read_signatures,
+    read_sites, read_te_hits, write_calls, write_clusters, write_genotypes,
+    write_signatures, write_sites, write_te_hits,
 )  # fmt: skip
 
 REF = "msu7"
@@ -424,3 +426,61 @@ def test_duplicate_filter_written_last_and_round_trips(tmp_path):
     assert row[SITE_COLUMNS.index("filter")] == "no_te_hit,duplicate"
     _, rows = read_sites(path)
     assert list(rows) == [site]
+
+
+def _genotypes() -> list[Genotype]:
+    site1, site2, site3, site4 = _sites()
+    return [
+        # 30 alt / 0 ref: AF 1.0; values chosen with at most 4 decimals so
+        # they survive the 4 dp text round trip unchanged.
+        Genotype(site1, 30, 0, 1.0, 0.8865, 1.0, "homozygous", 12.3456),
+        Genotype(site2, 15, 15, 0.5, 0.3315, 0.6685, "heterozygous", 4.5),
+        # Depth 0: AF and both bounds 0.0, class "other", margin 0.
+        Genotype(site3, 0, 0, 0.0, 0.0, 0.0, "other", 0.0),
+        Genotype(site4, 3, 27, 0.1, 0.0346, 0.2562, "somatic_insertion", 0.25),
+    ]  # fmt: skip
+
+
+def test_genotype_columns_extend_site_columns():
+    assert GENOTYPE_COLUMNS == (
+        *SITE_COLUMNS, "alt_reads", "ref_reads", "allele_fraction", "af_low",
+        "af_high", "genotype", "genotype_lr",
+    )  # fmt: skip
+
+
+def test_genotypes_round_trip_and_metadata(tmp_path):
+    path = tmp_path / "genotypes.tsv.gz"
+    n = write_genotypes(path, iter(_genotypes()), read_type=ReadType.HIFI,
+                        reference_id=REF, consensus_engine="abpoa")  # fmt: skip
+    assert n == 4
+    assert not Path(f"{path}.partial").exists()
+    meta, rows = read_genotypes(path)
+    assert meta["schema"] == "lr-genotypes"
+    assert meta["read_type"] == "hifi"
+    assert meta["reference_id"] == REF
+    assert meta["consensus_engine"] == "abpoa"
+    expected = [
+        Genotype(**{**g.__dict__, "site": _blank_te(g.site)}) for g in _genotypes()
+    ]
+    assert list(rows) == expected
+
+
+def test_genotype_file_layout(tmp_path):
+    path = tmp_path / "genotypes.tsv.gz"
+    write_genotypes(path, _genotypes()[:2], read_type=ReadType.ONT,
+                    reference_id=REF, consensus_engine="abpoa")  # fmt: skip
+    with gzip.open(path, "rt") as fh:
+        lines = fh.read().splitlines()
+    assert lines[0].split("\t")[:2] == ["#relocate3:lr-genotypes", "v1"]
+    assert tuple(lines[1].split("\t")) == GENOTYPE_COLUMNS
+    tail = lines[2].split("\t")[len(SITE_COLUMNS) :]
+    assert tail == ["30", "0", "1.0000", "0.8865", "1.0000", "homozygous",
+                    "12.3456"]  # fmt: skip
+
+
+def test_read_genotypes_rejects_sites_file(tmp_path):
+    path = tmp_path / "sites.tsv.gz"
+    write_sites(path, _sites(), read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="abpoa")  # fmt: skip
+    with pytest.raises(ValueError, match="wrong schema"):
+        read_genotypes(path)
