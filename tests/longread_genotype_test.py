@@ -238,10 +238,15 @@ def test_unmapped_is_not_ref():
     assert not is_ref_read(_aln(9000, [(M, 2000)], flag=4), BP)
 
 
-# Window edges: [lo, hi) = [9900, 10100) for insertions and deletions.
+# Window edges, BP 10000: the window's bases are [lo, hi) = [9900, 10100)
+# (the read must cover them). A deletion breaks it when a deleted base is one
+# of them; an insertion at reference position pos (between bases pos - 1 and
+# pos) when either neighbouring base is, i.e. lo <= pos <= hi: 9900 (before
+# the first window base) and 10100 (after the last) both break it, 9899 and
+# 10101 do not.
 @pytest.mark.parametrize(
     ("pos", "ref"),
-    [(9899, True), (9900, False), (10099, False), (10100, True)],
+    [(9899, True), (9900, False), (10099, False), (10100, False), (10101, True)],
 )
 def test_large_insertion_at_window_edges(pos, ref):
     # 9000 + (pos - 9000) puts the 60 bp insertion at pos; the read ends
@@ -253,6 +258,18 @@ def test_large_insertion_at_window_edges(pos, ref):
 def test_deletion_ending_just_before_window_is_ref():
     # 9000 + 840 = deletion over 9840..9899 (last deleted base lo - 1).
     assert is_ref_read(_aln(9000, [(M, 840), (D, 60), (M, 1200)]), BP)
+
+
+@pytest.mark.parametrize(
+    ("first", "ref"),
+    [(10099, False), (10100, True)],
+)
+def test_deletion_at_window_end(first, ref):
+    # Deletion of 60 bases from `first`: 10099 deletes the last window base
+    # (hi - 1) and breaks it; 10100 starts just past the window. The read
+    # still ends past hi either way.
+    aln = _aln(9000, [(M, first - 9000), (D, 60), (M, 1200)])
+    assert is_ref_read(aln, BP) is ref
 
 
 def test_alignment_without_cigar_is_not_ref():

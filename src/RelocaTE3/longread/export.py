@@ -28,10 +28,17 @@ Coordinates (``start..end``)
     With no TSD (``L = 0``) the span is the single base before the
     insertion, ``bp..bp``, as a short-read one-sided call with
     ``tsd_len 0`` on a left junction writes ``i_start = i_end = gend``
-    (insertions.py:964). A right-only ``ONE_SIDED`` long-read site has
-    ``bp`` = first base of the right flank (0-based), so its span is one
-    base left of the short-read right-junction value (``gstart``); the
-    Site record does not say which side was placed.
+    (insertions.py:964). A ``ONE_SIDED`` site whose call has no ``RIGHT``
+    clip (``n_clip_right == 0``) had no left-junction segment, so it was
+    placed from the right junction (longread/place.py rules 15 and 18):
+    its ``bp`` is the 0-based first base of the right flank, the TSD
+    start. It is written as the short-read right-junction-only call with
+    ``tsd_len 0``, ``i_start = i_end = gstart`` (insertions.py:959-964),
+    where ``gstart`` is the 1-based ``reference_start + 1``
+    (insertions.py:478) of that base: ``bp + 1 .. bp + 1``. A one-sided
+    site with clips on both sides is taken as placed from the left (the
+    Site record does not say which side aligned; the left side is tried
+    first).
 
 TSD
     The observed TSD; an empty one is written ``UNK``, the short-read
@@ -61,10 +68,12 @@ Family columns
     Built by the short-read formatter :func:`insertions._te_family_metadata_columns`
     (insertions.py:854-868) from an :class:`~RelocaTE3.models.Insertion`
     holding the call's family vote (longread/call.py rule 4). The vote
-    keeps only the winning family, so support is ``{call.family: k}`` with
-    ``hits = round(te_read_fraction * n_reads)`` hit reads and ``k =
+    keeps only the winning family, so support lists that family alone,
+    ``{call.family: k}`` (short-read support lists every family voted),
+    with ``hits = round(te_read_fraction * n_reads)`` hit reads and ``k =
     round(family_fraction * hits)`` votes (the tables store fractions to 4
-    dp, which round back exactly for n_reads < 5000); confidence ``k /
+    dp, which round back exactly for n_reads < 10000; a call with more
+    reads is refused, ValueError); confidence ``k /
     hits``; status as resolve_family (family.py:57-63): ``unique`` when
     ``k == hits``, ``dominant`` when ``2k > hits``, else ``ambiguous``; no
     hit reads -> no support, 0.0, ``unassigned``. Supporting-mate columns
@@ -87,9 +96,12 @@ characTErized
     ``chrom:start..end``, ``avg_flankers`` = ``alt_reads`` rendered with
     ``_format_number`` (``%g``, characterize.py:28-30), ``spanners`` =
     ``ref_reads``, ``status`` = ``genotype`` (one of the classes cohort
-    expects, cohort.py:75). The short-read writer keeps only two-sided or
-    ``supporting_junction`` rows (characterize.py:216-217); every PASS
-    long-read site is genotyped, so every one is written. Rows sort as
+    expects, cohort.py:75). Unlike the short-read writer, whose
+    ``avg_flankers`` is ``T / 2`` (junction reads averaged over the two
+    sides), it is the alt read count. The short-read writer keeps only
+    two-sided or ``supporting_junction`` rows (characterize.py:216-217);
+    every PASS long-read site is genotyped, so every one is written,
+    one-sided sites included. Rows sort as
     there: chromosome as text, then ``end`` as an integer, then TSD
     (characterize.py:506-508). Its GFF line repeats the writer's layout,
     including the strand in column 6 and ``.`` in column 7
@@ -102,7 +114,9 @@ all_nonref_insert order and tier GFF
     order), else by sequence name, then ``start``, ``end``. The tier GFF
     line is the short-read :func:`insertions._row_to_gff` of each row
     (insertions.py:1955-1998), the same call ``write_insertion_tiers``
-    makes.
+    makes. ``lr-export`` passes ``write_insertion_tiers`` no reference TE
+    annotation, so its ``.all`` tier equals ``.raw`` (the reference-TE
+    boundary filter needs one; it comes with L5b).
 
 Only PASS sites are exported (``call.passed``; lr-place adds
 ``DUPLICATE`` to the call filters).
@@ -116,7 +130,7 @@ from RelocaTE3.characterize import _format_family_support, _format_number
 from RelocaTE3.insertions import (
     _row_to_gff, _te_family_concordance, _te_family_metadata_columns,
 )  # fmt: skip
-from RelocaTE3.longread.model import NO_HIT, Genotype
+from RelocaTE3.longread.model import NO_HIT, Genotype, Placement
 from RelocaTE3.models import Insertion
 
 UNKNOWN_TSD = "UNK"
@@ -130,28 +144,51 @@ CHARACTERIZED_HEADER = (
 CHARACTERIZED_GFF_HEADER = "##gff-version 3"
 
 
-def short_read_span(breakpoint: int, tsd_length: int) -> tuple[int, int]:
+def short_read_span(
+    breakpoint: int, tsd_length: int, *, right_only: bool = False
+) -> tuple[int, int]:
     """1-based inclusive short-read ``(start, end)`` of a long-read site.
 
     Args:
-        breakpoint: 0-based insertion point (TSD = reference[bp - L : bp]).
+        breakpoint: 0-based insertion point (TSD = reference[bp - L : bp]);
+            for ``right_only``, the 0-based first base of the right flank.
         tsd_length: TSD length ``L``; 0 for no TSD.
+        right_only: The site was placed from its right junction only
+            (one-sided, so no TSD).
 
     Returns:
-        ``(bp - L + 1, bp)``, or ``(bp, bp)`` when ``L`` is 0.
+        ``(bp - L + 1, bp)``, ``(bp, bp)`` when ``L`` is 0, or ``(bp + 1,
+        bp + 1)`` when ``right_only`` (insertions.py:959-964 with
+        ``gstart``, insertions.py:478).
 
     Raises:
-        ValueError: If ``tsd_length`` is negative or exceeds ``breakpoint``.
+        ValueError: If ``tsd_length`` is negative or exceeds ``breakpoint``,
+            or is not 0 with ``right_only``.
     """
     if tsd_length < 0 or tsd_length > breakpoint:
         raise ValueError(f"bad TSD length {tsd_length} at breakpoint {breakpoint}")
+    if right_only:
+        if tsd_length:
+            raise ValueError(f"a right-only site has no TSD, got length "
+                             f"{tsd_length} at breakpoint {breakpoint}")  # fmt: skip
+        return breakpoint + 1, breakpoint + 1
     if tsd_length == 0:
         return breakpoint, breakpoint
     return breakpoint - tsd_length + 1, breakpoint
 
 
+#: Fractions are stored to 4 dp; below this many reads they round back to
+#: whole read counts exactly (error < 0.5 read).
+MAX_VOTE_READS = 10_000
+
+
 def _family_vote(gt: Genotype) -> tuple[dict[str, int], float, str]:
     call = gt.site.call
+    if call.n_reads >= MAX_VOTE_READS:
+        raise ValueError(
+            f"site {gt.site.site_id}: {call.n_reads} reads; the family vote "
+            f"can be rebuilt from the stored fractions only below "
+            f"{MAX_VOTE_READS} reads")  # fmt: skip
     hits = round(call.te_read_fraction * call.n_reads)
     votes = round(call.family_fraction * hits)
     if hits == 0 or votes == 0 or call.family == NO_HIT:
@@ -171,7 +208,9 @@ def _te_name(gt: Genotype, te_name: str) -> str:
 
 def _insertion(gt: Genotype, te_name: str) -> Insertion:
     site, call = gt.site, gt.site.call
-    start, end = short_read_span(site.breakpoint, len(site.tsd))
+    right_only = site.placement == Placement.ONE_SIDED and call.n_clip_right == 0
+    start, end = short_read_span(site.breakpoint, len(site.tsd),
+                                 right_only=right_only)  # fmt: skip
     spanning = call.n_ins + call.n_split_ins
     support, confidence, status = _family_vote(gt)
     primary = next(iter(support), "NA")
@@ -255,7 +294,8 @@ def export_rows(
         newlines or header.
 
     Raises:
-        ValueError: If a site's sequence is missing from ``sequence_order``.
+        ValueError: If a site's sequence is missing from ``sequence_order``,
+            or a PASS call has ``MAX_VOTE_READS`` reads or more.
     """
     rows = [(gt, _insertion(gt, te_name)) for gt in genotypes if gt.site.call.passed]
     if sequence_order is None:

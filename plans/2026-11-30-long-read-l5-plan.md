@@ -174,9 +174,12 @@ window false; MAPQ 10 false; secondary false. Commit.
 ### Task 5: `lr-export` CLI and cohort compatibility
 - `lr-export`: `--sample -o --genotypes [--te-name (default: "ALL"? use the
   same <TE> token the short-read path uses for multi-family runs — check)]`;
-  writes `<sample>.<TE>.all_nonref_insert.txt/.gff`, runs
+  writes `<target>.<te-name>.all_nonref_insert.txt/.gff`, runs
   `write_insertion_tiers` on it, writes `characTErized.txt/.gff`; refuse
   existing; timing `lr-export`; help "Long reads, 8/8".
+  Note 2026-11-30: names follow the short-read path with its defaults
+  (`--target ALL`, `--te-name repeat`); the sample is the strain column
+  only, so one sample per `--outdir` (was `<sample>.<TE>.*`).
 - Tests: golden files; `relocaTE3 cohort` (call `RelocaTE3.cli.main`) on two
   long-read exports -> genotype matrix rows = union of PASS sites; on one
   long-read + one short-read characTErized file (use a short-read fixture

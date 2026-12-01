@@ -54,6 +54,19 @@ def test_short_read_span_without_tsd_is_base_before_insertion():
     assert short_read_span(94368, 0) == (94368, 94368)
 
 
+def test_short_read_span_right_junction_only_is_tsd_start():
+    # A right-only one-sided breakpoint is the 0-based first base of the
+    # right flank; the short-read right junction with tsd_len 0 writes
+    # i_start = i_end = gstart (insertions.py:959-964), the 1-based
+    # reference_start + 1 (insertions.py:478) of that same base.
+    assert short_read_span(94368, 0, right_only=True) == (94369, 94369)
+
+
+def test_short_read_span_right_only_needs_no_tsd():
+    with pytest.raises(ValueError, match="right"):
+        short_read_span(94368, 3, right_only=True)
+
+
 # --- builders ----------------------------------------------------------------
 
 
@@ -194,6 +207,22 @@ SPLIT_CHAR = (
 )
 
 
+# One-sided site placed from the right: no RIGHT clips (no left-junction
+# segment), so the right junction placed it and its breakpoint is the TSD
+# start (place.py rule 18). The span is that base 1-based, as the short-read
+# right-junction-only call writes gstart (insertions.py:959-964).
+UNK_R = _gt(94368, "", "Bajie", "+", tier=CallTier.CLIP_ONLY,
+            placement=Placement.ONE_SIDED, n_reads=3, n_ins=0, n_clip_left=3,
+            alt=3, ref=2, genotype="heterozygous")  # fmt: skip
+UNK_R_NONREF = (
+    "Bajie\tUNK\tS1\tChr3\t94369..94369\t+\tT:3\tR:3\tL:0\t"
+    "ST:0\tSR:0\tSL:0\t" + _fam("Bajie=3", "1.000000", "unique")
+)
+UNK_R_CHAR = "S1\tBajie\tUNK\tChr3:94369..94369\t+\t3\t2\theterozygous\t" + _char_fam(
+    "Bajie=3", "1.000000", "unique"
+)
+
+
 @pytest.mark.parametrize(
     ("gt", "nonref", "char"),
     [
@@ -201,12 +230,46 @@ SPLIT_CHAR = (
         (HET, HET_NONREF, HET_CHAR),
         (CLIP, CLIP_NONREF, CLIP_CHAR),
         (UNK, UNK_NONREF, UNK_CHAR),
+        (UNK_R, UNK_R_NONREF, UNK_R_CHAR),
         (SPLIT, SPLIT_NONREF, SPLIT_CHAR),
     ],
-    ids=["homozygous", "heterozygous", "clip_only", "unknown_tsd", "split"],
-)
+    ids=["homozygous", "heterozygous", "clip_only", "unknown_tsd",
+         "unknown_tsd_right_only", "split"],
+)  # fmt: skip
 def test_golden_rows(gt, nonref, char):
     assert export_rows([gt], SAMPLE, "ALL") == ([nonref], [char])
+
+
+def test_split_part_te_column_and_strand():
+    # A nested split part whose own families differ from the call family:
+    # the TE column is families[0] (the TE at the left junction), the
+    # family support is the call's vote (Retro1), and the strand is the
+    # call's te_strand (a Site has no per-part strand).
+    part = _gt(109868, "AGTATACATGGT", "Retro1", "-",
+               families=("karma", "Dasheng"), n_reads=8, n_ins=0,
+               n_split_ins=8, alt=8, ref=0, split_from="ref:Chr3:108605")  # fmt: skip
+    (nonref,), (char,) = export_rows([part], SAMPLE, "ALL")
+    f = nonref.split("\t")
+    assert (f[0], f[5], f[12]) == ("karma", "-", "TE_family_support:Retro1=8")
+    c = char.split("\t")
+    assert (c[1], c[4], c[8]) == ("karma", "-", "Retro1=8")
+
+
+@pytest.mark.parametrize("n_reads", [10_000, 12_345])
+def test_family_vote_refuses_too_many_reads(n_reads):
+    # Fractions are stored to 4 dp; from 10000 reads on they no longer round
+    # back to a whole read count.
+    big = _gt(12819, "TTTGA", "Retro1", n_reads=n_reads, n_ins=n_reads,
+              alt=n_reads)  # fmt: skip
+    with pytest.raises(ValueError, match="ref:Chr3:12819"):
+        export_rows([big], SAMPLE, "ALL")
+
+
+def test_family_vote_below_bound():
+    ok = _gt(12819, "TTTGA", "Retro1", n_reads=9_999, n_ins=9_999,
+             te_read_fraction=0.9999, family_fraction=1.0, alt=9_999)  # fmt: skip
+    (nonref,), _ = export_rows([ok], SAMPLE, "ALL")
+    assert nonref.split("\t")[12] == "TE_family_support:Retro1=9998"
 
 
 def test_family_columns_match_short_read_formatter():

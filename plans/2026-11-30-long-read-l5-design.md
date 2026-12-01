@@ -30,10 +30,16 @@ lr-genotype: per site -> alt reads (the call's reads) + ref reads (BAM:
              reads crossing [bp-100, bp+100] with no insertion/clip there)
              -> AF, 95% Wilson CI, class -> <sample>.genotypes.tsv.gz
                       v
-lr-export:   -> <sample>.<TE>.all_nonref_insert.txt/.gff (short-read row layout)
-             -> tiers via the existing write_insertion_tiers (unchanged)
-             -> <sample>.<TE>.all_nonref_insert.characTErized.txt/.gff (exact header)
+lr-export:   -> <target>.<te-name>.all_nonref_insert.txt (short-read row layout)
+             -> .gff + tiers via the existing write_insertion_tiers (unchanged)
+             -> <target>.<te-name>.all_nonref_insert.characTErized.txt/.gff (exact header)
 ```
+
+Note 2026-11-30: file names follow the short-read path,
+`<target>.<te-name>.all_nonref_insert.*` with the short-read defaults
+`--target ALL`, `--te-name repeat`; the sample is the strain column, not
+part of the names, so one sample per `--outdir` (the earlier
+`<sample>.<TE>.*` was wrong).
 
 New modules `longread/genotype.py`, `longread/export.py`; new table
 `lr-genotypes` (site columns + `alt_reads`, `ref_reads`, `allele_fraction`,
@@ -95,8 +101,18 @@ At n = 30 (e = 0.02): k <= 1 -> other, 2..9 -> somatic_insertion,
 - The `start..end` convention is taken from the short-read code and pinned
   by a test that runs one site through both paths.
 - Tiers via `write_insertion_tiers`; GFF via the short-read GFF writer.
+  No reference TE annotation is passed, so `.all` equals `.raw` (the
+  boundary filter comes with L5b).
 - `characTErized.txt/.gff`: exact header; `avg_flankers` = alt, `spanners`
   = ref, `status` = genotype; `TE_family_*` from the L3 vote.
+
+Differences from the short-read files (noted 2026-11-30):
+
+- One-sided sites are kept in `characTErized` (every PASS site is
+  genotyped); short-read `characterize` drops them.
+- `avg_flankers` = alt reads; the short-read writer writes `T/2`.
+- Family support lists only the winning family (the L3 vote keeps only
+  it); short-read support lists every family voted.
 
 ## Testing
 

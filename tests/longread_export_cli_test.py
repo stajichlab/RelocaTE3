@@ -18,7 +18,9 @@ import pytest
 from RelocaTE3.characterize import Characterizer
 from RelocaTE3.cli import main
 from RelocaTE3.longread import cli as lr_cli
-from RelocaTE3.longread.model import FilterReason, Genotype, ReadType
+from RelocaTE3.longread.model import (
+    CallTier, FilterReason, Genotype, Placement, ReadType,
+)  # fmt: skip
 from RelocaTE3.longread.tables import write_genotypes
 from tests.longread_export_test import (
     HET, HET_CHAR, HET_NONREF, HOM, HOM_CHAR, HOM_NONREF, _char_fam, _fam, _gt,
@@ -149,6 +151,8 @@ def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     for opt in ("--sample", "--outdir", "--genotypes", "--te-name", "--genome"):
         assert opt in out
     assert "default: repeat" in out
+    # No reference TE annotation is passed, so the .all tier is .raw.
+    assert ".all tier equals .raw" in out
 
 
 def test_golden_files(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -251,6 +255,71 @@ def test_refuses_existing_output(tmp_path: Path, existing: str) -> None:
     assert (out / existing).read_text() == "old"
     assert sorted(p.name for p in out.iterdir()) == sorted([existing, "timing.tsv"])
     assert _timing(out)[0]["status"] == "FileExistsError"
+
+
+def test_refusal_says_one_outdir_per_sample(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / f"{STEM}.txt").write_text("old")
+    rc, _ = _export(tmp_path, [HOM], outdir=out)
+    assert rc == 1
+    assert "refusing to overwrite" in caplog.text
+    assert ("lr-export file names do not include the sample; use one --outdir "
+            "per sample") in caplog.text  # fmt: skip
+
+
+def test_single_read_one_sided_site_leaves_high_conf(tmp_path: Path) -> None:
+    # A PASS one-sided site with one RIGHT clip read (as with --min-support
+    # 1): L = 1, R = 0. write_insertion_tiers drops exactly that 1-vs-0
+    # pattern from high_conf (clean_false_positive.py:108) and keeps it in
+    # raw, all and the headline GFF (its TSD UNK is not a low-confidence
+    # class).
+    one = _gt(94368, "", "Bajie", "+", tier=CallTier.CLIP_ONLY,
+              placement=Placement.ONE_SIDED, n_reads=1, n_ins=0,
+              n_clip_right=1, alt=1, ref=9, genotype="other")  # fmt: skip
+    one_nonref = (
+        "Bajie\tUNK\tS1\tChr3\t94368..94368\t+\tT:1\tR:0\tL:1\t"
+        "ST:0\tSR:0\tSL:0\t" + _fam("Bajie=1", "1.000000", "unique")
+    )
+    one_gff = _tier_gff("Chr3", 94368, 94368, "+", "Bajie", "UNK", 0, 1,
+                        "Bajie=1", "1.000000", "unique")  # fmt: skip
+    rc, out = _export(tmp_path, [HOM, one])
+    assert rc == 0
+    assert _lines(out / f"{STEM}.txt") == [HOM_NONREF, one_nonref]
+    for tier in ("raw", "all"):
+        assert _lines(out / f"{STEM}.{tier}.txt") == [HOM_NONREF, one_nonref]
+        assert _lines(out / f"{STEM}.{tier}.gff") == [TIER_GFF[0], one_gff]
+    assert _lines(out / f"{STEM}.gff") == [TIER_GFF[0], one_gff]
+    assert _lines(out / f"{STEM}.high_conf.txt") == [HOM_NONREF]
+    assert _lines(out / f"{STEM}.high_conf.gff") == [TIER_GFF[0]]
+    char = _lines(out / f"{STEM}.characTErized.txt")[1:]
+    assert [r.split("\t")[3] for r in char] == ["Chr3:12815..12819",
+                                                "Chr3:94368..94368"]  # fmt: skip
+
+
+def test_headline_gff_must_equal_raw(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # lr-export writes no GFF of its own: it checks that the tiers' headline
+    # <stem>.gff is the full (raw) set, and fails cleanly if not.
+    from RelocaTE3 import insertions
+
+    real = insertions.write_insertion_tiers
+
+    def drop_headline(table, sample, *args, **kwargs):
+        tiers = real(table, sample, *args, **kwargs)
+        tiers["final"].write_text("")
+        return tiers
+
+    monkeypatch.setattr(insertions, "write_insertion_tiers", drop_headline)
+    rc, out = _export(tmp_path, [HOM, HET])
+    assert rc == 1
+    assert [p.name for p in out.iterdir()] == ["timing.tsv"]
+    assert _timing(out)[0]["status"] == "RuntimeError"
 
 
 def test_duplicate_cohort_site_key_refused_before_writing(

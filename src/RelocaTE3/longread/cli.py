@@ -36,7 +36,10 @@ Each stage reads the previous stage's file and writes one file into
   + ``.txt``, ``.gff``, the ``write_insertion_tiers`` tiers
   (``.raw``/``.all``/``.high_conf`` ``.txt``/``.gff``) and
   ``.characTErized.txt``/``.gff``, for PASS sites only (formats:
-  :mod:`RelocaTE3.longread.export`). ``--target`` defaults to ``ALL`` and
+  :mod:`RelocaTE3.longread.export`). No reference TE annotation is passed
+  to ``write_insertion_tiers``, so ``.all`` equals ``.raw`` (the boundary
+  filter comes with L5b); ``.gff`` is the tiers' headline set and must
+  equal ``.raw.gff``. ``--target`` defaults to ``ALL`` and
   ``--te-name`` to ``repeat``, the short-read defaults (find-insertions,
   run-all, Nextflow ``params.target``/``params.te_name``); ``--sample`` is
   the strain column, not part of the names, so one sample per
@@ -77,7 +80,7 @@ from RelocaTE3.longread.cluster import ClusterParams, cluster_signatures
 from RelocaTE3.longread.consensus import ENGINES, resolve_engine
 from RelocaTE3.longread.export import (
     CHARACTERIZED_GFF_HEADER, CHARACTERIZED_HEADER, characterized_gff_lines,
-    cohort_site_key, export_rows, nonref_gff_lines,
+    cohort_site_key, export_rows,
 )  # fmt: skip
 from RelocaTE3.longread.genotype import (
     ERROR_RATE, MIN_DEPTH, MIN_MAPQ, SOMATIC_AF, check_params, genotype_sites,
@@ -657,8 +660,13 @@ def cmd_lr_export(args: argparse.Namespace) -> int:
         order = None
         if args.genome is not None:
             order = _sequence_order(_require_file(Path(args.genome), "genome"))
-        _refuse_existing(staging, *finals,
-                         *(Path(f"{p}.partial") for p in finals))  # fmt: skip
+        try:
+            _refuse_existing(staging, *finals,
+                             *(Path(f"{p}.partial") for p in finals))  # fmt: skip
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"{exc}; lr-export file names do not include the sample; use "
+                "one --outdir per sample") from exc  # fmt: skip
         _, genotype_iter = read_genotypes(gpath)
         genotypes = list(_counted(genotype_iter, counts))
         _check_site_keys(genotypes, args.te_name)
@@ -669,14 +677,13 @@ def cmd_lr_export(args: argparse.Namespace) -> int:
         try:
             table = staging / f"{stem}.txt"
             _write_lines(table, nonref)
-            gff = nonref_gff_lines(nonref, args.sample)
-            _write_lines(staging / f"{stem}.gff", gff)
-            # The tiers rewrite <stem>.gff as the headline tier; no PASS row
-            # has a low-confidence class in its TSD column, so it must stay
-            # the full set.
-            write_insertion_tiers(table, args.sample)
-            if (staging / f"{stem}.gff").read_text().splitlines() != gff:
-                raise RuntimeError(f"tier GFF differs from the table GFF: {stem}.gff")
+            # The tiers write every GFF, <stem>.gff as the headline set. No
+            # PASS row has a low-confidence class in its TSD column, so the
+            # headline must be the full (raw) set.
+            tiers = write_insertion_tiers(table, args.sample)
+            if tiers["final"].read_bytes() != tiers["raw"].read_bytes():
+                raise RuntimeError(f"headline GFF {stem}.gff differs from "
+                                   f"{stem}.raw.gff")  # fmt: skip
             _write_lines(staging / f"{stem}.characTErized.gff",
                          characterized_gff_lines(characterized),
                          CHARACTERIZED_GFF_HEADER)  # fmt: skip
@@ -966,7 +973,9 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
          "Write the PASS genotyped sites in the short-read per-sample formats "
          "into <outdir>/<target>.<te-name>.all_nonref_insert.txt and .gff "
          "(the short-read names; the sample is the strain column), "
-         "the insertion tiers (.raw, .all, .high_conf), and "
+         "the insertion tiers (.raw, .all, .high_conf; no reference TE "
+         "annotation is passed, so the .all tier equals .raw: the "
+         "reference-TE boundary filter comes with L5b), and "
          ".characTErized.txt/.gff, which relocaTE3 cohort reads. Refuses "
          "existing outputs and two sites on one cohort site key. Appends a "
          "row to <outdir>/timing.tsv."),

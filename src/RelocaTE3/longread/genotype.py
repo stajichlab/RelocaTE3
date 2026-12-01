@@ -159,9 +159,13 @@ def is_ref_read(
     given): near a sequence end a read can only cross the clamped part. The
     alignment must be mapped, not secondary (supplementary is fine), have a
     CIGAR and MAPQ >= ``min_mapq``, start at or before ``lo`` and end at or
-    after ``hi``. Walking the CIGAR, no insertion of length >= ``min_indel``
-    may sit at a reference position in ``[lo, hi)``, and no deletion of that
-    length may delete a base in ``[lo, hi)``. A soft clip of length >=
+    after ``hi``, i.e. cover the window's bases ``[lo, hi)``. Walking the
+    CIGAR, an indel of length >= ``min_indel`` breaks the window when it
+    touches one of those bases: a deletion when it deletes one, an insertion
+    at reference position ``pos`` (between bases ``pos - 1`` and ``pos``)
+    when either neighbouring base is one, i.e. ``lo <= pos <= hi``; the
+    rule is symmetric, so an insertion right at either window edge counts.
+    A soft clip of length >=
     ``min_clip`` disqualifies only if its reference position
     (``reference_start`` for a leading clip, ``reference_end`` for a
     trailing one) is in ``[lo, hi]``; as the read must cross the window,
@@ -191,7 +195,7 @@ def is_ref_read(
     seen_ref = False  # a clip before any reference op is a leading clip
     for op, length in aln.cigartuples or []:
         if op == pysam.CINS:
-            if length >= min_indel and lo <= pos < hi:
+            if length >= min_indel and lo <= pos <= hi:
                 return False
         elif op == pysam.CDEL:
             if length >= min_indel and pos < hi and pos + length > lo:
