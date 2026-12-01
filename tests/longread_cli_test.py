@@ -1,4 +1,4 @@
-"""The long-read subcommands (lr-align through lr-genotype).
+"""The long-read subcommands (lr-align through lr-export).
 
 Parser tests need no tools; the end-to-end tests align the synthetic genome
 and reads of ``tests/longread_align_test.py`` (a 1 kb insert at 10 kb) with
@@ -57,6 +57,7 @@ LR_COMMANDS = [
     "lr-call",
     "lr-place",
     "lr-genotype",
+    "lr-export",
 ]
 
 
@@ -80,6 +81,8 @@ def test_top_level_help_lists_long_read_commands(
         assert f"Long reads, {n}/8" in flat
     assert "Long reads, 6/8: place calls exactly (consensus, breakpoint, TSD)" in flat
     assert "Long reads, 7/8: genotype sites (allele fraction, class)" in flat
+    assert ("Long reads, 8/8: export short-read-format files (all_nonref_insert, "
+            "tiers, characTErized)") in flat  # fmt: skip
 
 
 def test_lr_align_rejects_reads_and_bam_together(
@@ -620,7 +623,7 @@ def test_end_to_end_five_stages(
 
 
 @needs_tools
-def test_end_to_end_seven_stages(
+def test_end_to_end_eight_stages(
     lr_synthetic: tuple[Path, Path], tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("INFO")
@@ -691,6 +694,23 @@ def test_end_to_end_seven_stages(
     assert int(rows[-1]["records_in"]) == len(sites)
     assert int(rows[-1]["records_out"]) == len(genotypes)
     assert "genotypes by class:" in caplog.text
+    # Stage 8: the short-read files; the one PASS site, no TSD (UNK) on the
+    # base before the insertion (1-based INS_AT), TE the library family.
+    assert main(["lr-export", *so, "--genotypes", str(out / "S.genotypes.tsv.gz"),
+                 "--genome", str(fa)]) == 0  # fmt: skip
+    char = (out / "S.repeat.all_nonref_insert.characTErized.txt").read_text()
+    header, *char_rows = char.splitlines()
+    assert header.startswith("strain\tTE\tTSD\tchromosome.pos\t")
+    assert len(char_rows) == 1
+    f = char_rows[0].split("\t")
+    assert f[:8] == ["S", "synTE", "UNK", f"chr1:{INS_AT}..{INS_AT}", f[4], "3", "0",
+                     "homozygous"]  # fmt: skip
+    nonref = (out / "S.repeat.all_nonref_insert.txt").read_text().splitlines()
+    assert len(nonref) == 1 and nonref[0].startswith("synTE\tUNK\tS\tchr1\t")
+    assert (out / "S.repeat.all_nonref_insert.high_conf.gff").is_file()
+    rows = _timing(out)
+    assert (rows[-1]["stage"], rows[-1]["status"], rows[-1]["records_in"],
+            rows[-1]["records_out"]) == ("lr-export", "ok", str(len(genotypes)), "1")  # fmt: skip
 
 
 # --- lr-place on hand-written tables ---------------------------------------------

@@ -193,6 +193,16 @@ def _insertion(gt: Genotype, te_name: str) -> Insertion:
     )
 
 
+def cohort_site_key(gt: Genotype, te_name: str) -> tuple[str, int, int, str, str]:
+    """The ``cohort`` site key ``(chrom, start, end, strand, TE)`` of a site.
+
+    The key ``cohort`` builds from the characTErized row (cohort.py site
+    key); one sample with two rows on one key is a cohort error.
+    """
+    ins = _insertion(gt, te_name)
+    return ins.chrom, ins.start, ins.end, ins.strand, ins.te_name
+
+
 def _nonref_line(ins: Insertion, total: int, sample: str) -> str:
     # insertions.py:206-215, with T = alt_reads (see module docstring).
     return (

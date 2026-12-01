@@ -1,4 +1,4 @@
-"""Long-read subcommands: lr-align through lr-genotype.
+"""Long-read subcommands: lr-align through lr-export.
 
 Each stage reads the previous stage's file and writes one file into
 ``--outdir``, named after ``--sample``, and appends one row to
@@ -31,6 +31,20 @@ Each stage reads the previous stage's file and writes one file into
   schema line). The three tables must share read type and reference id,
   and the BAM/CRAM's sidecar, if any, must match them. No calls file is
   read: the sites table holds each call's cluster ids.
+- ``lr-export``: genotypes -> the short-read per-sample files, named
+  ``<sample>.<te-name>.all_nonref_insert`` + ``.txt``, ``.gff``, the
+  ``write_insertion_tiers`` tiers (``.raw``/``.all``/``.high_conf``
+  ``.txt``/``.gff``) and ``.characTErized.txt``/``.gff``, for PASS sites
+  only (formats: :mod:`RelocaTE3.longread.export`). ``--te-name``
+  defaults to ``repeat``, the short-read ``--te-name`` default
+  (find-insertions, run-all, Nextflow ``params.te_name``); the short-read
+  path puts ``<target>`` (``ALL``) where this puts ``<sample>``. Every
+  output and its ``.partial`` are checked for, and two PASS sites on one
+  ``cohort`` site key (chromosome, start, end, strand, TE) are refused,
+  before anything is written. The files are written into a staging
+  directory ``.<sample>.<te-name>.lr-export.partial`` in ``--outdir`` and
+  then renamed into place, ``characTErized.txt`` last; a failure removes
+  every file this run wrote.
 
 The table outputs keep their input's read type and reference id.
 
@@ -42,8 +56,10 @@ exits 1. No stage overwrites an existing output.
 from __future__ import annotations
 
 import argparse
+import gzip
 import logging
 import os
+import shutil
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -58,6 +74,10 @@ from RelocaTE3.longread.call import (
 )  # fmt: skip
 from RelocaTE3.longread.cluster import ClusterParams, cluster_signatures
 from RelocaTE3.longread.consensus import ENGINES, resolve_engine
+from RelocaTE3.longread.export import (
+    CHARACTERIZED_GFF_HEADER, CHARACTERIZED_HEADER, characterized_gff_lines,
+    cohort_site_key, export_rows, nonref_gff_lines,
+)  # fmt: skip
 from RelocaTE3.longread.genotype import (
     ERROR_RATE, MIN_DEPTH, MIN_MAPQ, SOMATIC_AF, check_params, genotype_sites,
 )  # fmt: skip
@@ -67,7 +87,8 @@ from RelocaTE3.longread.placements import iter_placements
 from RelocaTE3.longread.reference import LinearFastaReferenceSpace
 from RelocaTE3.longread.signatures import SignatureParams, collect_signatures
 from RelocaTE3.longread.tables import (
-    read_calls, read_clusters, read_signatures, read_sites, read_te_hits,
+    read_calls, read_clusters, read_genotypes, read_signatures, read_sites,
+    read_te_hits,
     write_calls, write_clusters, write_genotypes, write_signatures, write_sites,
     write_te_hits,
 )  # fmt: skip
@@ -565,6 +586,117 @@ def cmd_lr_genotype(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- lr-export --------------------------------------------------------------
+
+#: The short-read ``--te-name`` default (cli.py find-insertions/run-all,
+#: nextflow.config ``te_name``); it names the files, never a row's TE.
+EXPORT_TE_NAME = "repeat"
+#: Suffixes after ``<sample>.<te>.all_nonref_insert``, in rename order: the
+#: table and its tier files (names from insertions.write_insertion_tiers),
+#: then characTErized, whose ``.txt`` (the cohort input) goes last.
+EXPORT_SUFFIXES = (
+    ".txt", ".gff", ".raw.txt", ".raw.gff", ".all.txt", ".all.gff",
+    ".high_conf.txt", ".high_conf.gff",
+    ".characTErized.gff", ".characTErized.txt",
+)  # fmt: skip
+
+
+def _sequence_order(path: Path) -> list[str]:
+    """Sequence names in reference order from a FASTA (or its ``.fai``) or a FAI."""
+    fai = path if path.name.endswith(".fai") else Path(f"{path}.fai")
+    if fai.is_file():
+        with fai.open() as fh:
+            return [line.split("\t", 1)[0] for line in fh if line.strip()]
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt") as fh:
+        return [line[1:].split(maxsplit=1)[0] for line in fh
+                if line.startswith(">") and line[1:].strip()]  # fmt: skip
+
+
+def _check_site_keys(genotypes: list, te_name: str) -> None:
+    """Refuse two PASS sites on one cohort site key (cohort would fail later)."""
+    seen: dict[tuple, str] = {}
+    for gt in genotypes:
+        if not gt.site.call.passed:
+            continue
+        key = cohort_site_key(gt, te_name)
+        if key in seen:
+            chrom, start, end, strand, te = key
+            raise ValueError(
+                f"sites {seen[key]} and {gt.site.site_id} share the cohort site "
+                f"key {chrom}:{start}..{end} strand {strand} TE {te}; cohort "
+                "needs one row per site key and sample")  # fmt: skip
+        seen[key] = gt.site.site_id
+
+
+def _write_lines(path: Path, lines: list[str], header: str | None = None) -> None:
+    with path.open("w") as fh:
+        if header is not None:
+            fh.write(header + "\n")
+        fh.writelines(line + "\n" for line in lines)
+
+
+def cmd_lr_export(args: argparse.Namespace) -> int:
+    """Write the short-read per-sample files for the PASS genotyped sites."""
+    # Function-local: insertions imports the short-read stack, needed only here.
+    from RelocaTE3.insertions import write_insertion_tiers
+
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    stem = f"{args.sample}.{args.te_name}.all_nonref_insert"
+    finals = [outdir / f"{stem}{suffix}" for suffix in EXPORT_SUFFIXES]
+    staging = outdir / f".{args.sample}.{args.te_name}.lr-export.partial"
+    with stage_timer(outdir, "lr-export", args.sample) as counts:
+        gpath = _require_file(Path(args.genotypes), "genotypes file")
+        order = None
+        if args.genome is not None:
+            order = _sequence_order(_require_file(Path(args.genome), "genome"))
+        _refuse_existing(staging, *finals,
+                         *(Path(f"{p}.partial") for p in finals))  # fmt: skip
+        _, genotype_iter = read_genotypes(gpath)
+        genotypes = list(_counted(genotype_iter, counts))
+        _check_site_keys(genotypes, args.te_name)
+        nonref, characterized = export_rows(genotypes, args.sample, args.te_name,
+                                            sequence_order=order)  # fmt: skip
+        renamed: list[Path] = []
+        staging.mkdir()
+        try:
+            table = staging / f"{stem}.txt"
+            _write_lines(table, nonref)
+            gff = nonref_gff_lines(nonref, args.sample)
+            _write_lines(staging / f"{stem}.gff", gff)
+            # The tiers rewrite <stem>.gff as the headline tier; no PASS row
+            # has a low-confidence class in its TSD column, so it must stay
+            # the full set.
+            write_insertion_tiers(table, args.sample)
+            if (staging / f"{stem}.gff").read_text().splitlines() != gff:
+                raise RuntimeError(f"tier GFF differs from the table GFF: {stem}.gff")
+            _write_lines(staging / f"{stem}.characTErized.gff",
+                         characterized_gff_lines(characterized),
+                         CHARACTERIZED_GFF_HEADER)  # fmt: skip
+            _write_lines(staging / f"{stem}.characTErized.txt", characterized,
+                         CHARACTERIZED_HEADER)  # fmt: skip
+            unexpected = {p.name for p in staging.iterdir()} - {p.name for p in finals}
+            if unexpected:
+                raise RuntimeError(f"unexpected export files: {sorted(unexpected)}")
+            for final in finals:
+                os.replace(staging / final.name, final)
+                renamed.append(final)
+        except BaseException:
+            for path in renamed:
+                path.unlink(missing_ok=True)
+            raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        counts.records_out = len(characterized)
+    by_class = Counter(g.genotype for g in genotypes if g.site.call.passed)
+    log.info("exported by genotype: %s",
+             ", ".join(f"{c} {by_class[c]}" for c in GENOTYPES if by_class.get(c)))  # fmt: skip
+    log.info("lr-export wrote %s.* in %s (%d PASS sites of %d genotypes)",
+             stem, outdir, counts.records_out, counts.records_in)  # fmt: skip
+    return 0
+
+
 # --- parsers ----------------------------------------------------------------
 
 
@@ -741,8 +873,24 @@ def _menu_lr_genotype(parser: argparse.ArgumentParser) -> argparse.ArgumentParse
     return parser
 
 
+def _menu_lr_export(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    _add_sample_outdir(parser)
+    parser.add_argument("--genotypes", required=True,
+                        help="Genotypes file from lr-genotype")  # fmt: skip
+    parser.add_argument("--te-name", dest="te_name", default=EXPORT_TE_NAME,
+                        help="TE label in the output file names, as the "
+                        "short-read --te-name (default: %(default)s); a row's "
+                        "TE column is its family")  # fmt: skip
+    parser.add_argument("--genome", default=None,
+                        help="Reference FASTA or .fai, used only to order the "
+                        "all_nonref_insert rows by sequence as the short-read "
+                        "table is; without it, by sequence name")  # fmt: skip
+    parser.set_defaults(func=cmd_lr_export)
+    return parser
+
+
 def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
-    """Add the lr-align, -signatures, -cluster, -annotate, -call, -place, -genotype commands."""
+    """Add the lr-align, -signatures, -cluster, -annotate, -call, -place, -genotype, -export commands."""
     # Function-local to avoid a circular import (RelocaTE3.cli imports this
     # module); _add_common_args stays private because RelocaTE3/cli.py is not
     # edited beyond registering these commands.
@@ -798,6 +946,15 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
          "<outdir>/<sample>.genotypes.tsv.gz. The sites, clusters and "
          "signatures must share read type and reference id. Appends a row to "
          "<outdir>/timing.tsv."),
+        (_menu_lr_export, "lr-export",
+         "Long reads, 8/8: export short-read-format files (all_nonref_insert, "
+         "tiers, characTErized)",
+         "Write the PASS genotyped sites in the short-read per-sample formats "
+         "into <outdir>/<sample>.<te-name>.all_nonref_insert.txt and .gff, "
+         "the insertion tiers (.raw, .all, .high_conf), and "
+         ".characTErized.txt/.gff, which relocaTE3 cohort reads. Refuses "
+         "existing outputs and two sites on one cohort site key. Appends a "
+         "row to <outdir>/timing.tsv."),
     ]  # fmt: skip
     for menu, name, help, description in menus:
         parser = subparsers.add_parser(
