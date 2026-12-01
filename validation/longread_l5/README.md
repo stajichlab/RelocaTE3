@@ -48,9 +48,12 @@ Opteron nodes. With `CONSENSUS_ENGINE=auto` (the default) `lr-place` falls
 back to spoa when abPOA cannot load; spoa is slower and needs about 4-5 GB
 per worker for 11 kb elements.
 
-Runtime not yet measured for the gate. For scale: the eight stages on the
-HiFi 30x set take ~90–180 s in `tests/longread_genotype_panel_e2e_test.py`,
-and the L4 gate ran its ten read sets in 2 min 25 s (job 32486572).
+Measured 2026-11-30 (job 32609224, node r26, AMD EPYC 7713, 8 CPUs, commit
+`3a43396`): 3 min 30 s wall (sacct Elapsed) with the ONT-HQ 30x sample's
+stages already present from an earlier attempt, so expect ~4-5 min from
+scratch; peak memory 7.0 GB (sacct MaxRSS of the batch step, 7039336K),
+well under the 48 GB requested. Largest single stage: `lr-align` 2.0 GB,
+`lr-place` 1.8 GB. Results: `docs/2026-11-30-long-read-l5.md`.
 
 Overridable environment variables:
 

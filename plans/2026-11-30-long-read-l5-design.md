@@ -1,5 +1,7 @@
 # Long-read L5: genotyping and short-read-format outputs (design)
 
+> **Implemented 2026-11-30.** Final details that differ from this text are listed in docs/2026-11-30-long-read-l5.md ("Where the plan and the code differ").
+
 **Date:** 2026-11-30 (America/Los_Angeles)
 **Status:** approved by the maintainer 2026-11-30; implementation plan next.
 **Parent:** `plans/2026-11-09-long-read-algorithm-proposal.md`, steps 7–8.

@@ -1,5 +1,7 @@
 # Long-read L5: genotyping and short-read-format outputs — implementation plan
 
+> **Implemented 2026-11-30.** Final details that differ from this text are listed in docs/2026-11-30-long-read-l5.md ("Where the plan and the code differ").
+
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task.
 
 **Goal:** Add `lr-genotype` (allele fraction + genotype class per site from
