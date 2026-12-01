@@ -286,6 +286,8 @@ run_panel() {
   local n=0 sample platform coverage replicate reads control_reads
   while IFS=$'\t' read -r -u 3 sample platform coverage replicate reads control_reads \
     || [[ -n "$sample" ]]; do
+    # A manifest written with CRLF line ends leaves "\r" on the last field.
+    control_reads="${control_reads%$'\r'}"
     [[ "$sample" == "sample" || -z "$sample" ]] && continue
     ROWS+=("$key"$'\t'"$panel"$'\t'"$sample"$'\t'"$platform"$'\t'"$coverage")
     n=$((n + 1))
