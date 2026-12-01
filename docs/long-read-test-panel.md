@@ -101,3 +101,67 @@ pixi run python -m pytest tests/longread_short_panel_test.py -o addopts="" -q
 `tests/data/longread_short` is gitignored. Or set
 `RELOCATE3_LR_SHORT_PANEL=/path/to/chr3_lr_short`. Without either, the 3 panel
 tests skip and print where they looked.
+
+## Genotype panel (`chr3_lr_genotype`)
+
+Recorded: 2026-11-30.
+
+### What it is
+
+The Chr3 2 Mb fixture (`genomes/reference.fa` is byte-identical to
+`tests/data/sim_genome/MSU7.Chr3_2M.fa`) with 200 insertions of the same 14
+families, in mixed zygosity, for `lr-genotype`:
+
+| Group | Events | `cellular_fraction` | `expected_vaf` |
+|---|---|---|---|
+| homozygous | 40 | 1.0 | 1.0 |
+| heterozygous | 40 | 1.0 | 0.5 |
+| somatic_insertion | 40 | 0.1 | 0.05 |
+| somatic_insertion | 40 | 0.2 | 0.10 |
+| somatic_insertion | 40 | 0.4 | 0.20 |
+
+- Somatic insertions sit on one haplotype of a clone, so
+  `expected_vaf = cellular_fraction / 2`.
+- One sample, `cov30x_rep1`, on two platforms, each with a reference-only
+  control read set:
+
+  | Platform | Reads | Median length | N50 | Depth |
+  |---|---|---|---|---|
+  | ONT-HQ | 5414 | 9.9 kb | 16.6 kb | ~32x |
+  | HiFi | 4305 | 15.0 kb | 15.2 kb | ~32x |
+
+- TSD = `reference[position - tsd_length : position]` (checked by the shape
+  test).
+- TE library for RelocaTE3: `config/te_library.source.fa` (byte-identical to
+  the small panel's `config/te_library.fa`; first header word = truth
+  `te_family`). `config/te_library.tevarsim.fa` is the simulator's copy with
+  rewritten ids (`<name>#Unknown/Unknown`); do not use it.
+- Insertions may fall inside reference TEs.
+- Observed VAF by read origin (`qc/observed_vaf.tsv`) runs above
+  `expected_vaf`: heterozygous 0.52–0.54, somatic 0.4 0.23–0.25, somatic 0.2
+  ~0.11, somatic 0.1 0.07. Score allele fractions against `expected_vaf`
+  knowing this offset.
+
+`tests/longread_genotype_panel_test.py` checks the shape: two manifest rows
+with reads and controls, 200 truth rows, 40 per group, the `expected_vaf`
+rule, the reference and TSD rule, the library names, and the build check.
+
+### Where it is built
+
+- Workspace pipeline: `make_simulation_new/pipeline/make_chr3_lr_genotype/`
+  (see its `README.md`; run `bash pipeline/make_chr3_lr_genotype/submit.sh`).
+- Output: `make_simulation_new/results/chr3_lr_genotype/`, with `.complete`
+  and `check_result PASS` in `build_info.tsv`.
+
+### Use from RelocaTE3
+
+From the repository root (HPCC path; elsewhere, point to your own build):
+
+```bash
+ln -s /rhome/nmath020/wessler_bigdata/rice/make_simulated_genome/make_simulation_new/results/chr3_lr_genotype tests/data/longread_genotype
+pixi run python -m pytest tests/longread_genotype_panel_test.py -o addopts="" -q
+```
+
+`tests/data/longread_genotype` is gitignored. Or set
+`RELOCATE3_LR_GENOTYPE_PANEL=/path/to/chr3_lr_genotype`. Without either, the
+panel tests skip and print where they looked.
