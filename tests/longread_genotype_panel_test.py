@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.longread_panel_helpers import _last_run
+
 ROOT = Path(__file__).resolve().parents[1]
 # An empty RELOCATE3_LR_GENOTYPE_PANEL falls back to the default, not to ".".
 PANEL = Path(
@@ -116,27 +118,6 @@ def test_library_names_are_the_truth_families():
     names = set(_fasta(LIBRARY))
     assert len(names) == 14
     assert families <= names
-
-
-def _last_run(rows: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Rows after the last ``run_start`` row (all rows if there is none).
-
-    The workspace pipeline appends to ``build_info.tsv``: each rebuild adds
-    a ``run_start`` block, and only the rows after the last one describe the
-    current build (``pipeline/make_chr3_lr_genotype/lib.sh``
-    ``exit_if_complete`` reads it the same way).
-    """
-    starts = [i for i, r in enumerate(rows) if r["key"] == "run_start"]
-    return rows[starts[-1] + 1 :] if starts else rows
-
-
-def test_last_run_keeps_rows_after_the_last_run_start():
-    rows = [{"key": k, "value": v} for k, v in (
-        ("run_start", "t1"), ("check_result", "FAIL"),
-        ("run_start", "t2"), ("check_result", "PASS"),
-    )]  # fmt: skip
-    assert _last_run(rows) == [{"key": "check_result", "value": "PASS"}]
-    assert _last_run(rows[1:2]) == rows[1:2]
 
 
 def test_build_is_complete_and_checked():

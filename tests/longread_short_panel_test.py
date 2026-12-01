@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.longread_panel_helpers import _last_run
+
 ROOT = Path(__file__).resolve().parents[1]
 # An empty RELOCATE3_LR_SHORT_PANEL falls back to the default, not to ".".
 PANEL = Path(
@@ -50,10 +52,6 @@ def test_build_is_complete_and_checked():
     assert (PANEL / ".complete").is_file()
     with open(PANEL / "build_info.tsv", newline="") as handle:
         rows = list(csv.DictReader(handle, delimiter="\t"))
-    # build_info.tsv is append-only: only rows after the last run_start
-    # describe the current build (the workspace pipeline reads it this way).
-    starts = [i for i, r in enumerate(rows) if r["key"] == "run_start"]
-    if starts:
-        rows = rows[starts[-1] + 1 :]
+    rows = _last_run(rows)  # build_info.tsv is append-only
     results = [r["value"] for r in rows if r["key"] == "check_result"]
     assert results == ["PASS"]

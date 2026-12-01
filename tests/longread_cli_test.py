@@ -916,6 +916,9 @@ def test_lr_genotype_rejects_sidecar_mismatch(
     args = _genotype_tables(tmp_path, sidecar_ref="other")
     assert main(["lr-genotype", "--sample", "S", "-o", str(tmp_path / "o"), *args]) == 1
     assert "recorded by lr-align" in caplog.text
+    # lr-genotype has no --reference-id: the value comes from the sites table.
+    assert "--reference-id" not in caplog.text
+    assert f"reference_id 'ref' from {tmp_path / 'in.sites.tsv.gz'}" in caplog.text
     assert not (tmp_path / "o" / "S.genotypes.tsv.gz").exists()
 
 

@@ -20,14 +20,13 @@ from pathlib import Path
 import pytest
 
 from RelocaTE3.cli import main
-from RelocaTE3.longread.model import Genotype
 from RelocaTE3.longread.tables import read_genotypes
 from tests.longread_align_test import HAVE_TOOLS
 from tests.longread_genotype_panel_test import GENOME, LIBRARY, PANEL
+from tests.longread_panel_helpers import match
 
 STAGES = ["lr-align", "lr-signatures", "lr-cluster", "lr-annotate", "lr-call",
           "lr-place", "lr-genotype", "lr-export"]  # fmt: skip
-MAX_DIST = 50
 GERMLINE = ("homozygous", "heterozygous")
 
 pytestmark = [
@@ -54,51 +53,10 @@ def _reads(platform: str, sample: str) -> Path:
     return PANEL / row["reads"]
 
 
-def _family(g: Genotype) -> str:
-    return g.site.families[0] if g.site.families else g.site.call.family
-
-
 def _group(t: dict[str, str]) -> str:
     if t["biological_class"] == "somatic_insertion":
         return f"somatic_{float(t['cellular_fraction']):g}"
     return t["biological_class"]
-
-
-def match(
-    genotypes: list[Genotype], truth: list[dict[str, str]]
-) -> list[tuple[Genotype, dict[str, str]]]:
-    """Greedy 1:1 by distance: same chromosome and family, |bp - pos| <= 50."""
-    pairs = []
-    for gi, g in enumerate(genotypes):
-        for ti, t in enumerate(truth):
-            d = abs(int(t["position"]) - g.site.breakpoint)
-            if (t["chrom"] == g.site.call.locus.sequence_id and d <= MAX_DIST
-                    and t["te_family"] == _family(g)):  # fmt: skip
-                pairs.append((d, gi, ti))
-    used_g: set[int] = set()
-    used_t: set[int] = set()
-    matched = []
-    for _, gi, ti in sorted(pairs):
-        if gi in used_g or ti in used_t:
-            continue
-        used_g.add(gi)
-        used_t.add(ti)
-        matched.append((genotypes[gi], truth[ti]))
-    return matched
-
-
-def test_match_is_greedy_one_to_one_by_distance():
-    from tests.longread_export_test import _gt
-
-    a = _gt(1000, "TAA", "mPing")  # breakpoint 1000
-    b = _gt(1010, "TAA", "mPing")
-    truth = [
-        {"chrom": "Chr3", "position": "1012", "te_family": "mPing"},
-        {"chrom": "Chr3", "position": "1003", "te_family": "mPing"},
-        {"chrom": "Chr3", "position": "1001", "te_family": "Retro1"},
-    ]
-    got = {(g.site.breakpoint, t["position"]) for g, t in match([a, b], truth)}
-    assert got == {(1000, "1003"), (1010, "1012")}
 
 
 def test_hifi_cov30x_eight_stages_genotype_the_panel(tmp_path: Path) -> None:

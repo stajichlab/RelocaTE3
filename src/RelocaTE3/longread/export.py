@@ -3,8 +3,10 @@
 Pure functions only; nothing here opens a file. They turn PASS
 :class:`~RelocaTE3.longread.model.Genotype` records into the lines of the
 short-read ``<target>.<te_name>.all_nonref_insert.txt``, its tier GFF, and
-``*.characTErized.{txt,gff}``, so ``cohort``, MultiQC and Nextflow read a
-long-read sample unchanged. The short-read modules are imported, never
+``*.characTErized.{txt,gff}``, so ``cohort`` (and its MultiQC summary
+table) and the Nextflow cohort process read long-read exports unchanged;
+per-sample ``sample-stats`` does not (it needs short-read intermediates).
+The short-read modules are imported, never
 edited; where a short-read writer is a pure function (the tier GFF row, the
 family metadata columns, number formatting) it is called, not copied.
 Returned lines carry no trailing newline and no header; the writer adds

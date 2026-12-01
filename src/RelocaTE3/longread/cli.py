@@ -211,21 +211,34 @@ def _read_meta(path: Path) -> dict[str, str]:
     return meta
 
 
-def _check_meta(alignment: Path, reference_id: str, read_type: ReadType) -> None:
-    """Compare the alignment's sidecar, if any, with the given options."""
+def _check_meta(alignment: Path, reference_id: str, read_type: ReadType,
+                source: str = "--reference-id") -> None:  # fmt: skip
+    """Compare the alignment's sidecar, if any, with the given values.
+
+    ``source`` names where ``reference_id`` and ``read_type`` came from, for
+    the messages: the default means the ``--reference-id`` and
+    ``--read-type`` options; lr-genotype passes its sites file path.
+    """
+
+    def given(key: str, value: object) -> str:
+        if source == "--reference-id":
+            option = "--reference-id" if key == "reference_id" else "--read-type"
+            return f"{option} {value!r}"
+        return f"{key} {value!r} from {source}"
+
     path = _meta_path(alignment)
     if not os.path.lexists(path):  # a dangling link or directory fails in _read_meta
-        log.info("no sidecar %s (a user BAM/CRAM); --reference-id %r and "
-                 "--read-type %s are not checked", path, reference_id,
-                 read_type)  # fmt: skip
+        log.info("no sidecar %s (a user BAM/CRAM); %s and %s are not checked",
+                 path, given("reference_id", reference_id),
+                 given("read_type", read_type.value))  # fmt: skip
         return
     meta = _read_meta(path)
-    for key, given, option in (("reference_id", reference_id, "--reference-id"),
-                               ("read_type", read_type.value, "--read-type")):  # fmt: skip
+    for key, value in (("reference_id", reference_id),
+                       ("read_type", read_type.value)):  # fmt: skip
         if key not in meta:
             raise ValueError(f"{path}: sidecar has no {key}")
-        if meta[key] != given:
-            raise ValueError(f"{option} {given!r} differs from {key} "
+        if meta[key] != value:
+            raise ValueError(f"{given(key, value)} differs from {key} "
                              f"{meta[key]!r} recorded by lr-align in {path}")  # fmt: skip
     log.info("sidecar %s matches (reference_id %s, read_type %s)", path,
              reference_id, read_type)  # fmt: skip
@@ -560,7 +573,7 @@ def cmd_lr_genotype(args: argparse.Namespace) -> int:
         _check_same_origin([(site_path, site_meta), (clu_path, clu_meta),
                             (sig_path, sig_meta)])  # fmt: skip
         read_type = _read_type_of(site_meta, site_path)
-        _check_meta(bam, site_meta["reference_id"], read_type)
+        _check_meta(bam, site_meta["reference_id"], read_type, source=str(site_path))
         log.info("genotype parameters: min_mapq=%d error_rate=%g somatic_af=%g "
                  "min_depth=%d", args.min_mapq, args.error_rate,
                  args.somatic_af, args.min_depth)  # fmt: skip
