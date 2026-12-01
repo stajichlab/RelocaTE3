@@ -26,7 +26,10 @@ from tests.longread_export_test import (
 
 SAMPLE = "S1"
 TE = "repeat"  # the short-read --te-name default (cli.py find-insertions/run-all)
-STEM = f"{SAMPLE}.{TE}.all_nonref_insert"
+TARGET = "ALL"  # the short-read --target default (cli.py run-all/find-insertions)
+# The short-read file names (<target>.<te_name>.all_nonref_insert, cli.py
+# run-all/run-batch/cohort lookups); the sample is the strain column only.
+STEM = f"{TARGET}.{TE}.all_nonref_insert"
 
 # Somatic site: 2 alt reads (2 INS signatures, both voted mPing -> unique,
 # mPing=2, 1.000000), 28 ref reads. TSD TAA at bp 150000 -> 149998..150000.
@@ -170,10 +173,30 @@ def test_golden_files(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
 
 
 def test_te_name_names_the_files(tmp_path: Path) -> None:
-    rc, out = _export(tmp_path, [HOM], "--te-name", "ALL")
+    rc, out = _export(tmp_path, [HOM], "--te-name", "mping")
     assert rc == 0
-    assert (out / f"{SAMPLE}.ALL.all_nonref_insert.characTErized.txt").is_file()
+    assert (out / "ALL.mping.all_nonref_insert.characTErized.txt").is_file()
     assert not (out / f"{STEM}.txt").exists()
+
+
+def test_target_names_the_files_sample_stays_the_strain(tmp_path: Path) -> None:
+    rc, out = _export(tmp_path, [HOM], "--target", "Chr3")
+    assert rc == 0
+    stem = out / f"Chr3.{TE}.all_nonref_insert"
+    assert not (out / f"{STEM}.txt").exists()
+    assert [r.split("\t")[2] for r in _lines(Path(f"{stem}.txt"))] == [SAMPLE]
+    char = _lines(Path(f"{stem}.characTErized.txt"))[1:]
+    assert [r.split("\t")[0] for r in char] == [SAMPLE]
+
+
+def test_default_names_match_the_short_read_run_all_names(tmp_path: Path) -> None:
+    # run-all (cli.py) and run-batch's cohort lookup build
+    # <target>.<te_name>.all_nonref_insert with --target ALL, --te-name repeat.
+    rc, out = _export(tmp_path, [HOM])
+    assert rc == 0
+    assert (out / "ALL.repeat.all_nonref_insert.txt").is_file()
+    assert (out / "ALL.repeat.all_nonref_insert.characTErized.txt").is_file()
+    assert not list(out.glob(f"{SAMPLE}.*"))
 
 
 def test_genome_sets_nonref_order(tmp_path: Path) -> None:
@@ -322,7 +345,7 @@ def test_cohort_on_two_long_read_exports(tmp_path: Path) -> None:
     cohort = tmp_path / "cohort"
     assert main(["cohort", "-i",
                  str(out1 / f"{STEM}.characTErized.txt"),
-                 str(out2 / f"S2.{TE}.all_nonref_insert.characTErized.txt"),
+                 str(out2 / f"{STEM}.characTErized.txt"),
                  "-o", str(cohort)]) == 0  # fmt: skip
     assert _matrix(cohort) == [
         ["chromosome", "start", "end", "strand", "TE", "S1", "S2"],

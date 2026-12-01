@@ -698,16 +698,16 @@ def test_end_to_end_eight_stages(
     # base before the insertion (1-based INS_AT), TE the library family.
     assert main(["lr-export", *so, "--genotypes", str(out / "S.genotypes.tsv.gz"),
                  "--genome", str(fa)]) == 0  # fmt: skip
-    char = (out / "S.repeat.all_nonref_insert.characTErized.txt").read_text()
+    char = (out / "ALL.repeat.all_nonref_insert.characTErized.txt").read_text()
     header, *char_rows = char.splitlines()
     assert header.startswith("strain\tTE\tTSD\tchromosome.pos\t")
     assert len(char_rows) == 1
     f = char_rows[0].split("\t")
     assert f[:8] == ["S", "synTE", "UNK", f"chr1:{INS_AT}..{INS_AT}", f[4], "3", "0",
                      "homozygous"]  # fmt: skip
-    nonref = (out / "S.repeat.all_nonref_insert.txt").read_text().splitlines()
+    nonref = (out / "ALL.repeat.all_nonref_insert.txt").read_text().splitlines()
     assert len(nonref) == 1 and nonref[0].startswith("synTE\tUNK\tS\tchr1\t")
-    assert (out / "S.repeat.all_nonref_insert.high_conf.gff").is_file()
+    assert (out / "ALL.repeat.all_nonref_insert.high_conf.gff").is_file()
     rows = _timing(out)
     assert (rows[-1]["stage"], rows[-1]["status"], rows[-1]["records_in"],
             rows[-1]["records_out"]) == ("lr-export", "ok", str(len(genotypes)), "1")  # fmt: skip

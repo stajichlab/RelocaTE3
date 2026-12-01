@@ -31,20 +31,21 @@ Each stage reads the previous stage's file and writes one file into
   schema line). The three tables must share read type and reference id,
   and the BAM/CRAM's sidecar, if any, must match them. No calls file is
   read: the sites table holds each call's cluster ids.
-- ``lr-export``: genotypes -> the short-read per-sample files, named
-  ``<sample>.<te-name>.all_nonref_insert`` + ``.txt``, ``.gff``, the
-  ``write_insertion_tiers`` tiers (``.raw``/``.all``/``.high_conf``
-  ``.txt``/``.gff``) and ``.characTErized.txt``/``.gff``, for PASS sites
-  only (formats: :mod:`RelocaTE3.longread.export`). ``--te-name``
-  defaults to ``repeat``, the short-read ``--te-name`` default
-  (find-insertions, run-all, Nextflow ``params.te_name``); the short-read
-  path puts ``<target>`` (``ALL``) where this puts ``<sample>``. Every
-  output and its ``.partial`` are checked for, and two PASS sites on one
-  ``cohort`` site key (chromosome, start, end, strand, TE) are refused,
-  before anything is written. The files are written into a staging
-  directory ``.<sample>.<te-name>.lr-export.partial`` in ``--outdir`` and
-  then renamed into place, ``characTErized.txt`` last; a failure removes
-  every file this run wrote.
+- ``lr-export``: genotypes -> the short-read per-sample files, named as
+  the short-read path names them, ``<target>.<te-name>.all_nonref_insert``
+  + ``.txt``, ``.gff``, the ``write_insertion_tiers`` tiers
+  (``.raw``/``.all``/``.high_conf`` ``.txt``/``.gff``) and
+  ``.characTErized.txt``/``.gff``, for PASS sites only (formats:
+  :mod:`RelocaTE3.longread.export`). ``--target`` defaults to ``ALL`` and
+  ``--te-name`` to ``repeat``, the short-read defaults (find-insertions,
+  run-all, Nextflow ``params.target``/``params.te_name``); ``--sample`` is
+  the strain column, not part of the names, so one sample per
+  ``--outdir``. Every output and its ``.partial`` are checked for, and two
+  PASS sites on one ``cohort`` site key (chromosome, start, end, strand,
+  TE) are refused, before anything is written. The files are written into
+  a staging directory ``.<target>.<te-name>.lr-export.partial`` in
+  ``--outdir`` and then renamed into place, ``characTErized.txt`` last; a
+  failure removes every file this run wrote.
 
 The table outputs keep their input's read type and reference id.
 
@@ -591,7 +592,10 @@ def cmd_lr_genotype(args: argparse.Namespace) -> int:
 #: The short-read ``--te-name`` default (cli.py find-insertions/run-all,
 #: nextflow.config ``te_name``); it names the files, never a row's TE.
 EXPORT_TE_NAME = "repeat"
-#: Suffixes after ``<sample>.<te>.all_nonref_insert``, in rename order: the
+#: The short-read ``--target`` default (cli.py find-insertions/run-all/
+#: sample-stats, nextflow.config ``target``); it names the files only.
+EXPORT_TARGET = "ALL"
+#: Suffixes after ``<target>.<te>.all_nonref_insert``, in rename order: the
 #: table and its tier files (names from insertions.write_insertion_tiers),
 #: then characTErized, whose ``.txt`` (the cohort input) goes last.
 EXPORT_SUFFIXES = (
@@ -643,9 +647,11 @@ def cmd_lr_export(args: argparse.Namespace) -> int:
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    stem = f"{args.sample}.{args.te_name}.all_nonref_insert"
+    # The short-read names (cli.py run-all/run-batch, insertions.py); the
+    # sample is the strain column only.
+    stem = f"{args.target}.{args.te_name}.all_nonref_insert"
     finals = [outdir / f"{stem}{suffix}" for suffix in EXPORT_SUFFIXES]
-    staging = outdir / f".{args.sample}.{args.te_name}.lr-export.partial"
+    staging = outdir / f".{args.target}.{args.te_name}.lr-export.partial"
     with stage_timer(outdir, "lr-export", args.sample) as counts:
         gpath = _require_file(Path(args.genotypes), "genotypes file")
         order = None
@@ -874,9 +880,17 @@ def _menu_lr_genotype(parser: argparse.ArgumentParser) -> argparse.ArgumentParse
 
 
 def _menu_lr_export(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    _add_sample_outdir(parser)
+    parser.add_argument("--sample", required=True,
+                        help="Sample name; the strain column of every row "
+                        "(not part of the file names)")  # fmt: skip
+    parser.add_argument("-o", "--outdir", required=True,
+                        help="Output directory (created if missing); one "
+                        "sample per directory, as the short-read results/")  # fmt: skip
     parser.add_argument("--genotypes", required=True,
                         help="Genotypes file from lr-genotype")  # fmt: skip
+    parser.add_argument("-c", "--target", default=EXPORT_TARGET,
+                        help="Target label in the output file names, as the "
+                        "short-read --target (default: %(default)s)")  # fmt: skip
     parser.add_argument("--te-name", dest="te_name", default=EXPORT_TE_NAME,
                         help="TE label in the output file names, as the "
                         "short-read --te-name (default: %(default)s); a row's "
@@ -950,7 +964,8 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
          "Long reads, 8/8: export short-read-format files (all_nonref_insert, "
          "tiers, characTErized)",
          "Write the PASS genotyped sites in the short-read per-sample formats "
-         "into <outdir>/<sample>.<te-name>.all_nonref_insert.txt and .gff, "
+         "into <outdir>/<target>.<te-name>.all_nonref_insert.txt and .gff "
+         "(the short-read names; the sample is the strain column), "
          "the insertion tiers (.raw, .all, .high_conf), and "
          ".characTErized.txt/.gff, which relocaTE3 cohort reads. Refuses "
          "existing outputs and two sites on one cohort site key. Appends a "
