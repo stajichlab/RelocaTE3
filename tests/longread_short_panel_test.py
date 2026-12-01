@@ -50,5 +50,10 @@ def test_build_is_complete_and_checked():
     assert (PANEL / ".complete").is_file()
     with open(PANEL / "build_info.tsv", newline="") as handle:
         rows = list(csv.DictReader(handle, delimiter="\t"))
+    # build_info.tsv is append-only: only rows after the last run_start
+    # describe the current build (the workspace pipeline reads it this way).
+    starts = [i for i, r in enumerate(rows) if r["key"] == "run_start"]
+    if starts:
+        rows = rows[starts[-1] + 1 :]
     results = [r["value"] for r in rows if r["key"] == "check_result"]
     assert results == ["PASS"]
