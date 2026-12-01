@@ -59,7 +59,7 @@ from RelocaTE3.longread.call import (
 from RelocaTE3.longread.cluster import ClusterParams, cluster_signatures
 from RelocaTE3.longread.consensus import ENGINES, resolve_engine
 from RelocaTE3.longread.genotype import (
-    ERROR_RATE, MIN_DEPTH, MIN_MAPQ, SOMATIC_MAX, genotype_sites,
+    ERROR_RATE, MIN_DEPTH, MIN_MAPQ, SOMATIC_AF, check_params, genotype_sites,
 )  # fmt: skip
 from RelocaTE3.longread.model import GENOTYPES, Reference, ReadType, TeHit
 from RelocaTE3.longread.place import place_calls, write_insert_fasta
@@ -519,6 +519,8 @@ def cmd_lr_genotype(args: argparse.Namespace) -> int:
     out = outdir / f"{args.sample}.genotypes.tsv.gz"
     stats: dict[str, int] = {}
     with stage_timer(outdir, "lr-genotype", args.sample) as counts:
+        check_params(error_rate=args.error_rate, somatic_af=args.somatic_af,
+                     min_depth=args.min_depth, min_mapq=args.min_mapq)  # fmt: skip
         site_path = _require_file(Path(args.sites), "sites file")
         clu_path = _require_file(Path(args.clusters), "clusters file")
         sig_path = _require_file(Path(args.signatures), "signatures file")
@@ -534,9 +536,9 @@ def cmd_lr_genotype(args: argparse.Namespace) -> int:
                             (sig_path, sig_meta)])  # fmt: skip
         read_type = _read_type_of(site_meta, site_path)
         _check_meta(bam, site_meta["reference_id"], read_type)
-        log.info("genotype parameters: min_mapq=%d error_rate=%g somatic_max=%g "
+        log.info("genotype parameters: min_mapq=%d error_rate=%g somatic_af=%g "
                  "min_depth=%d", args.min_mapq, args.error_rate,
-                 args.somatic_max, args.min_depth)  # fmt: skip
+                 args.somatic_af, args.min_depth)  # fmt: skip
         sites = list(_counted(site_iter, counts))
         # Keep only what the sites need: their clusters, and a read id (not
         # the whole signature, with its sequences) per member signature.
@@ -548,7 +550,7 @@ def cmd_lr_genotype(args: argparse.Namespace) -> int:
         genotypes = genotype_sites(
             sites, clusters, signature_reads, bam, reference_fasta=args.genome,
             min_mapq=args.min_mapq, error_rate=args.error_rate,
-            somatic_max=args.somatic_max, min_depth=args.min_depth, stats=stats,
+            somatic_af=args.somatic_af, min_depth=args.min_depth, stats=stats,
         )  # fmt: skip
         counts.records_out = write_genotypes(
             out, genotypes, read_type=read_type,
@@ -725,13 +727,16 @@ def _menu_lr_genotype(parser: argparse.ArgumentParser) -> argparse.ArgumentParse
                         help="Reference genome FASTA; needed only for a CRAM")  # fmt: skip
     parser.add_argument("--error-rate", type=float, default=ERROR_RATE,
                         help="Per-read error rate of the genotype likelihood")  # fmt: skip
-    parser.add_argument("--somatic-max", type=float, default=SOMATIC_MAX,
-                        help="Highest allele fraction of the somatic model")  # fmt: skip
+    parser.add_argument("--somatic-af", type=float, default=SOMATIC_AF,
+                        help="Fixed allele fraction of the somatic model; "
+                        "needs error rate < it < 0.5")  # fmt: skip
     parser.add_argument("--min-depth", type=int, default=MIN_DEPTH,
                         help="Fewest alt + ref reads to classify; fewer gives "
                         "'other'")  # fmt: skip
     parser.add_argument("--min-mapq", type=int, default=MIN_MAPQ,
-                        help="Lowest MAPQ of a reference read")  # fmt: skip
+                        help="Lowest MAPQ of a reference read; keep it equal "
+                        "to lr-signatures --min-mapq so alt and ref reads "
+                        "pass the same filter")  # fmt: skip
     parser.set_defaults(func=cmd_lr_genotype)
     return parser
 

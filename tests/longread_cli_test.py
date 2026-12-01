@@ -899,6 +899,48 @@ def test_lr_genotype_rejects_sidecar_mismatch(
     assert not (tmp_path / "o" / "S.genotypes.tsv.gz").exists()
 
 
+@pytest.mark.parametrize(
+    "option",
+    [["--error-rate", "0"], ["--error-rate", "0.15"], ["--somatic-af", "0.5"],
+     ["--somatic-af", "0.01"], ["--min-depth", "0"], ["--min-mapq", "-1"]],
+)  # fmt: skip
+def test_lr_genotype_rejects_bad_params(
+    option: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Refused before any input is read.
+    def no_read(path):
+        raise AssertionError("an input was read")
+
+    monkeypatch.setattr(lr_cli, "read_sites", no_read)
+    out = tmp_path / "o"
+    args = ["lr-genotype", "--sample", "S", "-o", str(out),
+            *_genotype_tables(tmp_path), *option]  # fmt: skip
+    assert main(args) == 1
+    assert sorted(p.name for p in out.iterdir()) == ["timing.tsv"]
+    assert _timing(out)[0]["status"] == "ValueError"
+
+
+def test_lr_genotype_cram_without_genome_is_refused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    args = _genotype_tables(tmp_path)
+    cram = tmp_path / "x.lr.cram"
+    cram.write_bytes(b"not read")
+    args[args.index("--bam") + 1] = str(cram)
+    out = tmp_path / "o"
+    assert main(["lr-genotype", "--sample", "S", "-o", str(out), *args]) == 1
+    assert "CRAM input needs --genome" in caplog.text
+    assert not (out / "S.genotypes.tsv.gz").exists()
+
+
+def test_lr_genotype_help_options(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["lr-genotype", "--help"]) == 0
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "--somatic-af" in flat and "--somatic-max" not in flat
+    # argparse may wrap after the hyphen of "lr-".
+    assert "lr-signatures --min-mapq" in flat.replace("lr- ", "lr-")
+
+
 @pytest.mark.parametrize("which", [1, 3, 5, 7])
 def test_lr_genotype_missing_input_is_an_error(tmp_path: Path, which: int) -> None:
     args = _genotype_tables(tmp_path)

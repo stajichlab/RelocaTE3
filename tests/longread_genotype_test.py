@@ -44,34 +44,33 @@ def test_wilson_interval_depth_zero():
 
 
 # --- classify --------------------------------------------------------------
-# e = 0.02. ln 0.98 = -0.020203, ln 0.02 = -3.912023, ln 0.5 = -0.693147,
-# ln 0.35 = -1.049822, ln 0.65 = -0.430783. At n = 30:
-#   het (p=0.5) = 30 * -0.693147 = -20.7944 for every k.
-#   somatic for k >= 11 has k/n > 0.35, so p = 0.35:
-#     k=12: 12*-1.049822 + 18*-0.430783 = -12.5979 - 7.7541 = -20.3520 > het
-#     k=13: 13*-1.049822 + 17*-0.430783 = -13.6477 - 7.3233 = -20.9710 < het
-#   so the largest somatic k is 12 and the smallest heterozygous k is 13.
-#   hom (p=0.98):
-#     k=24: 24*-0.020203 + 6*-3.912023 = -0.4849 - 23.4721 = -23.9570 < het
-#     k=25: 25*-0.020203 + 5*-3.912023 = -0.5051 - 19.5601 = -20.0652 > het
-#   so the smallest homozygous k is 25.
+# e = 0.02, somatic p fixed at 0.15. ln 0.98 = -0.020203, ln 0.02 = -3.912023,
+# ln 0.5 = -0.693147, ln 0.15 = -1.897120, ln 0.85 = -0.162519. At n = 30:
+#   het     = 30 * -0.693147                      = -20.7944 for every k
+#   somatic = k*-1.897120 + (30-k)*-0.162519      = -4.8756 - 1.734601 k
+#   absent  = k*-3.912023 + (30-k)*-0.020203      = -0.6061 - 3.891820 k
+#   hom     = k*-0.020203 + (30-k)*-3.912023
+#   somatic > absent when 2.157219 k > 4.2695, k > 1.98: smallest somatic k 2
+#     (k=1: absent -4.4979, somatic -6.6102; k=2: somatic -8.3448 > absent
+#     -8.3897).
+#   somatic > het when 1.734601 k < 15.9188, k < 9.18: largest somatic k 9
+#     (k=9: somatic -20.4870 > het -20.7944; k=10: somatic -22.2216 < het).
+#   hom > het: k=24: -0.4849 - 23.4721 = -23.9570 < het; k=25: -0.5051 -
+#     19.5601 = -20.0652 > het: largest het k 24, smallest hom k 25.
 
 
 @pytest.mark.parametrize(
     ("k", "n", "expected"),
     [
         (30, 30, "homozygous"),  # hom -0.6061 vs het -20.7944
-        (15, 15 + 15, "heterozygous"),  # het -20.7944 vs somatic(0.35) -22.2091
-        # 3/30: somatic p = 0.1: 3*-2.302585 + 27*-0.105361 = -6.9078 - 2.8447
-        # = -9.7525; absent 3*-3.912023 + 27*-0.020203 = -12.2815.
-        (3, 3 + 27, "somatic_insertion"),
-        # 6/30: somatic p = 0.2: 6*-1.609438 + 24*-0.223144 = -9.6566 - 5.3554
-        # = -15.0121; het -20.7944.
-        (6, 6 + 24, "somatic_insertion"),
-        # 0/30: absent 30*-0.020203 = -0.6061; het -20.7944 is the runner-up.
-        (0, 30, "other"),
-        (12, 30, "somatic_insertion"),  # boundary: largest somatic k
-        (13, 30, "heterozygous"),  # boundary: smallest heterozygous k
+        (15, 15 + 15, "heterozygous"),  # het -20.7944 vs somatic -30.8946
+        (3, 30, "somatic_insertion"),  # somatic -10.0794 vs absent -12.2815
+        (6, 30, "somatic_insertion"),  # somatic -15.2832 vs het -20.7944
+        (0, 30, "other"),  # absent -0.6061 vs somatic -4.8756
+        (1, 30, "other"),  # boundary: largest k called absent
+        (2, 30, "somatic_insertion"),  # boundary: smallest somatic k
+        (9, 30, "somatic_insertion"),  # boundary: largest somatic k
+        (10, 30, "heterozygous"),  # boundary: smallest heterozygous k
         (24, 30, "heterozygous"),  # boundary: largest heterozygous k
         (25, 30, "homozygous"),  # boundary: smallest homozygous k
     ],
@@ -86,10 +85,12 @@ def test_classify_classes_and_positive_margin(k, n, expected):
     ("k", "n", "margin"),
     [
         (30, 30, 20.1883),  # hom -0.6061 - het -20.7944
-        (3, 30, 2.5291),  # somatic -9.7525 - absent -12.2815
-        (0, 30, 20.1883),  # absent -0.6061 - het -20.7944
-        (12, 30, 0.4425),  # somatic -20.3520 - het -20.7944 (rounding: 0.44246)
-        (13, 30, 0.1766),  # het -20.7944 - somatic -20.9710
+        (3, 30, 2.2022),  # somatic -10.0794 - absent -12.2815
+        (0, 30, 4.2695),  # absent -0.6061 - somatic -4.8756
+        (1, 30, 2.1123),  # absent -4.4979 - somatic -6.6102
+        (2, 30, 0.0450),  # somatic -8.3448 - absent -8.3897
+        (9, 30, 0.3074),  # somatic -20.4870 - het -20.7944
+        (10, 30, 1.4272),  # het -20.7944 - somatic -22.2216
         (25, 30, 0.7292),  # hom -20.0652 - het -20.7944
     ],
 )
@@ -97,11 +98,39 @@ def test_classify_margin_is_log_likelihood_gap(k, n, margin):
     assert round(classify(k, n)[1], 4) == margin
 
 
+def test_classify_somatic_af_option_moves_the_model():
+    # somatic_af 0.3 (ln 0.3 = -1.203973, ln 0.7 = -0.356675) moves the
+    # largest somatic k at n = 30 from 9 to 11:
+    #   k=11: 11*-1.203973 + 19*-0.356675 = -13.2437 - 6.7768 = -20.0205 > het
+    #   k=12: 12*-1.203973 + 18*-0.356675 = -14.4477 - 6.4202 = -20.8678 < het
+    assert classify(10, 30)[0] == "heterozygous"  # at the default 0.15
+    assert classify(11, 30, somatic_af=0.3)[0] == "somatic_insertion"
+    assert classify(12, 30, somatic_af=0.3)[0] == "heterozygous"
+
+
 def test_classify_low_depth_is_other():
     assert classify(2, 2) == ("other", 0.0)
     assert classify(0, 0) == ("other", 0.0)
     # 4 < min_depth 5 even when every read is alt.
     assert classify(4, 4) == ("other", 0.0)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"error_rate": 0.0},
+        {"error_rate": -0.01},
+        {"error_rate": 0.15},  # not below somatic_af 0.15
+        {"error_rate": 0.2},
+        {"somatic_af": 0.5},
+        {"somatic_af": 0.6},
+        {"somatic_af": 0.02},  # not above error_rate 0.02
+        {"min_depth": 0},
+    ],
+)
+def test_classify_rejects_bad_parameters(kwargs):
+    with pytest.raises(ValueError):
+        classify(5, 10, **kwargs)
 
 
 # --- is_ref_read -----------------------------------------------------------
@@ -209,6 +238,43 @@ def test_unmapped_is_not_ref():
     assert not is_ref_read(_aln(9000, [(M, 2000)], flag=4), BP)
 
 
+# Window edges: [lo, hi) = [9900, 10100) for insertions and deletions.
+@pytest.mark.parametrize(
+    ("pos", "ref"),
+    [(9899, True), (9900, False), (10099, False), (10100, True)],
+)
+def test_large_insertion_at_window_edges(pos, ref):
+    # 9000 + (pos - 9000) puts the 60 bp insertion at pos; the read ends
+    # 1200 bp later, past the window.
+    aln = _aln(9000, [(M, pos - 9000), (I, 60), (M, 1200)])
+    assert is_ref_read(aln, BP) is ref
+
+
+def test_deletion_ending_just_before_window_is_ref():
+    # 9000 + 840 = deletion over 9840..9899 (last deleted base lo - 1).
+    assert is_ref_read(_aln(9000, [(M, 840), (D, 60), (M, 1200)]), BP)
+
+
+def test_alignment_without_cigar_is_not_ref():
+    a = pysam.AlignedSegment(HEADER)
+    a.query_name, a.flag, a.reference_id = "r1", 0, 0
+    a.reference_start, a.mapping_quality = 9000, 60
+    assert not is_ref_read(a, BP)
+
+
+def test_window_is_clamped_at_sequence_start():
+    # bp 50, flank 100 -> window [0, 150]: a read from 0 to 1000 crosses it.
+    assert is_ref_read(_aln(0, [(M, 1000)]), 50)
+    assert not is_ref_read(_aln(0, [(M, 149)]), 50)  # ends before 150
+
+
+def test_window_is_clamped_at_sequence_end():
+    # bp 19950 on the 20 kb Chr3 -> window [19850, 20000] with ref_length.
+    aln = _aln(19000, [(M, 1000)])  # 19000..20000
+    assert is_ref_read(aln, 19950, ref_length=20000)
+    assert not is_ref_read(aln, 19950)  # unclamped hi 20050 is never reached
+
+
 # --- genotype_sites ----------------------------------------------------------
 # A sorted, indexed BAM on the same 20 kb Chr3 with a site at bp 10000:
 #   r1..r9  cross [9900, 10100] as reference (r1 also has a crossing
@@ -224,18 +290,21 @@ def test_unmapped_is_not_ref():
 #   half = 1.96 * sqrt(0.24/15 + 3.8416/900) / d
 #        = 1.96 * sqrt(0.0202684) / d = 1.96 * 0.142367 / d = 0.222146
 #   -> (0.1982, 0.6425).
-# classify(6, 15), e = 0.02: het 15*-0.693147 = -10.3972; somatic p =
-#   min(0.4, 0.35) = 0.35: 6*-1.049822 + 9*-0.430783 = -6.2989 - 3.8770
-#   = -10.1760; hom 6*-0.020203 + 9*-3.912023 = -35.3294; absent
-#   6*-3.912023 + 9*-0.020203 = -23.6539 -> somatic_insertion, margin
-#   -10.1760 - -10.3972 = 0.2212.
+# classify(6, 15), e = 0.02, somatic p 0.15: het 15*-0.693147 = -10.3972;
+#   somatic 6*-1.897120 + 9*-0.162519 = -11.3827 - 1.4627 = -12.8454; hom
+#   6*-0.020203 + 9*-3.912023 = -35.3294; absent 6*-3.912023 + 9*-0.020203
+#   = -23.6540 -> heterozygous, margin -10.3972 - -12.8454 = 2.4482.
 # A second site at bp 3000 has no reads and no signatures: depth 0 -> other.
+# Near the start, e1 (0..500) and e2 (0..100) test the clamped window of a
+# site at bp 50: [0, 150] -> e1 is ref, e2 is not.
 
 
 def _write_bam(path: Path) -> Path:
     reads = [
         *[(f"r{i}", 9000, [(M, 2000)], 60, 0) for i in range(1, 10)],
         ("r1", 9500, [(M, 1000)], 60, 2048),
+        ("e1", 0, [(M, 500)], 60, 0),  # crosses the clamped window [0, 150]
+        ("e2", 0, [(M, 100)], 60, 0),  # ends at 100, short of 150
         ("s1", 9000, [(M, 1050)], 60, 0),
         ("s2", 9950, [(M, 1000)], 60, 0),
         ("q1", 9000, [(M, 2000)], 5, 0),
@@ -299,13 +368,14 @@ def test_genotype_sites_counts_alt_and_ref_reads(tmp_path: Path) -> None:
     assert (g.alt_reads, g.ref_reads) == (6, 9)
     assert g.allele_fraction == pytest.approx(0.4)
     assert (round(g.af_low, 4), round(g.af_high, 4)) == (0.1982, 0.6425)
-    assert g.genotype == "somatic_insertion"
-    assert round(g.genotype_lr, 4) == 0.2212
+    assert g.genotype == "heterozygous"
+    assert round(g.genotype_lr, 4) == 2.4482
     assert (empty.alt_reads, empty.ref_reads, empty.allele_fraction) == (0, 0, 0.0)
     assert (empty.af_low, empty.af_high) == (0.0, 0.0)
     assert (empty.genotype, empty.genotype_lr) == ("other", 0.0)
-    assert stats == {"sites": 2, "depth_zero": 1, "homozygous": 0,
-                     "heterozygous": 0, "somatic_insertion": 1, "other": 1}  # fmt: skip
+    assert stats == {"sites": 2, "depth_zero": 1, "low_depth": 1,
+                     "homozygous": 0, "heterozygous": 1, "somatic_insertion": 0,
+                     "other": 1}  # fmt: skip
 
 
 def test_genotype_sites_thresholds_are_passed_on(tmp_path: Path) -> None:
@@ -343,3 +413,38 @@ def test_genotype_sites_unknown_sequence_is_an_error(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="chrX"):
         genotype_sites([site], CLUSTERS, SIGNATURE_READS, bam)
+
+
+def test_genotype_sites_split_parts_share_alt_reads(tmp_path: Path) -> None:
+    # A composite insert split into two sites keeps one call (one set of
+    # clusters), so both parts get the same 6 alt reads and 9 ref reads.
+    bam = _write_bam(tmp_path / "x.bam")
+    first = _site("ref:Chr3:10000", BP, ("k1", "k2"))
+    second = Site(**{**first.__dict__, "site_id": "ref:Chr3:10000:2",
+                     "split_from": "ref:Chr3:10000"})  # fmt: skip
+    a, b = genotype_sites([first, second], CLUSTERS, SIGNATURE_READS, bam)
+    assert (a.alt_reads, a.ref_reads) == (b.alt_reads, b.ref_reads) == (6, 9)
+
+
+def test_genotype_sites_near_sequence_start(tmp_path: Path) -> None:
+    bam = _write_bam(tmp_path / "x.bam")
+    stats: dict[str, int] = {}
+    (g,) = genotype_sites([_site("ref:Chr3:50", 50, ("k0",))], CLUSTERS,
+                          SIGNATURE_READS, bam, stats=stats)  # fmt: skip
+    assert (g.alt_reads, g.ref_reads, g.genotype) == (0, 1, "other")
+    assert (stats["depth_zero"], stats["low_depth"]) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"min_mapq": -1},
+        {"min_depth": 0},
+        {"error_rate": 0.0},
+        {"somatic_af": 0.5},
+    ],  # fmt: skip
+)
+def test_genotype_sites_rejects_bad_parameters(tmp_path: Path, kwargs) -> None:
+    bam = _write_bam(tmp_path / "x.bam")
+    with pytest.raises(ValueError):
+        genotype_sites([], CLUSTERS, SIGNATURE_READS, bam, **kwargs)

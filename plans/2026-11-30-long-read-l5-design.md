@@ -16,7 +16,7 @@ MultiQC and the Nextflow pipeline work on long-read samples unchanged.
 | Question | Decision |
 |---|---|
 | Scope | Split. L5 = genotyping + short-read-format outputs + cohort compatibility. L5b (next) = reference-TE absence (DEL signatures, a reference TE annotation input, a toolkit feature that deletes chosen reference TEs from a simulated sample) |
-| Classification | Binomial genotype likelihood: homozygous (p = 1 - e), heterozygous (p = 0.5), somatic_insertion (best p in [e, 0.35]), absent (p = e -> `other`); best model wins; depth < 5 -> `other`. New logic (long reads have no RelocaTE2 counterpart); class names match `characterize` |
+| Classification | Binomial genotype likelihood: homozygous (p = 1 - e), heterozygous (p = 0.5), somatic_insertion (fixed p = 0.15, option `--somatic-af`; see Decision 2026-11-30 below), absent (p = e -> `other`); best model wins (ties: homozygous, heterozygous, somatic, absent); depth < 5 -> `other`. New logic (long reads have no RelocaTE2 counterpart); class names match `characterize` |
 | Gate | New mixed-class Chr3 panel (40 each: homozygous, heterozygous, somatic 10/20/40%), ONT-HQ and HiFi at 30x + controls. At 30x on both: >= 90% correct class for matched homozygous/heterozygous; median abs AF error <= 0.10 on matched heterozygous/somatic; `cohort` runs end to end on two exports with row counts equal to PASS sites. Somatic recall/class per fraction, AF calibration, control false calls, and the L4 panel rerun are reported only |
 | Structure | Approach A: two stages, `lr-genotype` (counts from the BAM) and `lr-export` (pure format transform). Rejected: one stage doing both (format changes would recount); counting inside `lr-place` (needs the BAM; heavier) |
 | Output header | `characTErized.txt` keeps the exact short-read header, so one cohort can mix short- and long-read samples. Long-read extras (AF, CI, placement) stay in `lr-genotypes` and the insert FASTA |
@@ -40,6 +40,23 @@ New modules `longread/genotype.py`, `longread/export.py`; new table
 `af_low`, `af_high`, `genotype`, `genotype_lr`). Short-read modules are
 imported, not edited.
 
+### Decision 2026-11-30: fixed somatic allele fraction
+
+Maintainer decision. The free somatic fit (best p in [e, 0.35]) called true
+heterozygotes somatic 18% of the time at 30x. The somatic model now uses a
+fixed p = 0.15 (`--somatic-af`); the absent model and the tie order stay.
+Exact binomial class rates with p = 0.15 at 30x:
+
+| True state | Called correctly |
+|---|---|
+| heterozygous (AF 0.5) | 97.8% heterozygous |
+| somatic AF 0.20 | 92.8% somatic |
+| somatic AF 0.10 | 81.6% somatic |
+| homozygous | 100% homozygous |
+
+At n = 30 (e = 0.02): k <= 1 -> other, 2..9 -> somatic_insertion,
+10..24 -> heterozygous, >= 25 -> homozygous.
+
 ## Counting and classification
 
 1. **Alt reads:** distinct reads of the site's call (its INS, SPLIT_INS and
@@ -50,11 +67,15 @@ imported, not edited.
    deletion >= 50 bp and no soft clip >= 100 bp inside the window, and whose
    read is not an alt read. One count per read; one fetch per site, sites
    in sorted order. One-sided clip sites use their reported breakpoint.
+   The window is clamped to `[0, sequence length]`; near a sequence end
+   ref reads are counted over the clamped part.
 3. **AF** = alt / (alt + ref); 95% Wilson interval.
 4. **Class:** n = alt + ref, k = alt, e = 0.02; log-likelihoods of the four
    models above; best wins; `genotype_lr` = margin over the runner-up;
-   n < 5 -> `other`. e, the 0.35 ceiling and the depth of 5 are options;
-   the gate run checks them against the panel's 50% heterozygous and
+   n < 5 -> `other`. The somatic model has a fixed p = 0.15 (it replaced a
+   free fit clamped to [e, 0.35]). e, the somatic AF and the depth of 5 are
+   options, checked up front (0 < e < somatic AF < 0.5, depth >= 1); the
+   gate run checks them against the panel's 50% heterozygous and
    10/20/40% somatic sites. At 30x a 40% somatic site is hard to tell from
    heterozygous, which is why somatic class accuracy is reported only.
 5. **Truth AF** in the scorer is the toolkit's `expected_vaf` per event.
