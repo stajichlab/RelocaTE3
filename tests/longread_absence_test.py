@@ -13,7 +13,8 @@ import pysam
 import pytest
 
 from RelocaTE3.longread.absence import (
-    DeletionCluster, DeletionEvidence, cluster_deletions, collect_deletions,
+    DeletionCluster, DeletionEvidence, best_per_copy, cluster_deletions,
+    collect_deletions,
     count_copy_ref_reads, deletions_from_alignment, genotype_absences,
     match_copies, split_deletions,
 )  # fmt: skip
@@ -104,6 +105,23 @@ def test_small_pieces_do_not_chain():
     ]  # fmt: skip
 
 
+def test_cigar_deletion_longer_than_max_del_dropped():
+    # 300D -> [2000, 2300), 300 bp: kept at max_del 300, dropped at 299.
+    aln = _aln(1000, [(M, 1000), (D, 300), (M, 1000)])
+    assert [(d.start, d.end) for d in deletions_from_alignment(aln, max_del=300)] == [
+        (2000, 2300)
+    ]
+    assert deletions_from_alignment(aln, max_del=299) == []
+
+
+def test_cigar_deletion_default_max_del_is_50kb():
+    # 50_001D is one base over the default 50_000.
+    aln = _aln(1000, [(M, 1000), (D, 50_001), (M, 1000)])
+    assert deletions_from_alignment(aln) == []
+    aln = _aln(1000, [(M, 1000), (D, 50_000), (M, 1000)])
+    assert [(d.start, d.end) for d in deletions_from_alignment(aln)] == [(2000, 52_000)]
+
+
 # --- split_deletions --------------------------------------------------------
 # Read of 3000 bp. A: read [0, 1500) at ref [1000, 2500); B: read [1500,
 # 3000) at ref [4500, 6000). Deletion [2500, 4500), 2 kb.
@@ -127,6 +145,14 @@ def test_split_pair_reverse():
     assert split_deletions([a, b]) == [
         DeletionEvidence("r1", "Chr3", 2500, 4500, "split", 60)
     ]
+
+
+def test_split_pair_longer_than_max_del_dropped():
+    # Same pair as test_split_pair_forward: gap [2500, 4500) is 2000 bp.
+    a = _rec(1000, [(M, 1500), (S, 1500)])
+    b = _rec(4500, [(H, 1500), (M, 1500)], flag=SUPPLEMENTARY)
+    assert len(split_deletions([a, b], max_del=2000)) == 1
+    assert split_deletions([a, b], max_del=1999) == []
 
 
 def test_split_opposite_strands_not_paired():
@@ -238,6 +264,23 @@ def test_collect_deletions_min_mapq_option(tmp_path):
 def test_collect_deletions_cram_needs_reference(tmp_path):
     with pytest.raises(ValueError, match="reference_fasta"):
         collect_deletions(tmp_path / "x.cram")
+
+
+def test_collect_deletions_max_del_counts_too_long(tmp_path):
+    # max_del 1000: the three 300 bp CIGAR deletions stay; the 2000 bp split
+    # deletion of s1 is dropped and counted.
+    bam = _write_bam(tmp_path / "s.bam")
+    stats: dict[str, int] = {}
+    got = collect_deletions(bam, max_del=1000, stats=stats)
+    assert [(d.read_id, d.kind) for d in got] == [
+        ("c1", "cigar"), ("c2", "cigar"), ("x", "cigar")]  # fmt: skip
+    assert (stats["too_long"], stats["cigar"], stats["split"]) == (1, 3, 0)
+
+
+def test_collect_deletions_default_too_long_zero(tmp_path):
+    stats: dict[str, int] = {}
+    collect_deletions(_write_bam(tmp_path / "s.bam"), stats=stats)
+    assert stats["too_long"] == 0
 
 
 # --- cluster_deletions ------------------------------------------------------
@@ -493,3 +536,41 @@ def test_read_ref_absences_requires_annotation_metadata(tmp_path):
                         {"annotation": "a.out"})  # fmt: skip
     with pytest.raises(ValueError, match="annotation_sha256"):
         read_ref_absences(path)
+
+
+# --- best_per_copy ----------------------------------------------------------
+
+
+def _row(cid, del_start, del_end, alt, *, cstart=5000, cend=7000):
+    if cid == ".":
+        return RefAbsence(".", ".", ".", "Chr3", 0, 0, ".", del_start, del_end,
+                          alt, 0, 1.0, 0.5, 1.0, "unannotated_deletion", 0.0,
+                          alt, 0)  # fmt: skip
+    return RefAbsence(cid, "Gypsy1", "Gypsy1", "Chr3", cstart, cend, "+",
+                      del_start, del_end, alt, 0, 1.0, 0.5, 1.0, "homozygous",
+                      3.0, alt, 0)  # fmt: skip
+
+
+def test_best_per_copy_keeps_most_alt_reads():
+    a, b = _row("c1", 5000, 7000, 4), _row("c1", 5010, 7010, 9)
+    other = _row("c2", 9000, 9500, 3, cstart=9000, cend=9500)
+    assert best_per_copy([a, other, b]) == [other, b]
+
+
+def test_best_per_copy_tie_larger_reciprocal_overlap():
+    # Copy [5000, 7000). a [5000, 7000): overlap 1.0. b [4900, 7000):
+    # overlap 2000, min(2000/2100, 2000/2000) = 0.952.
+    a, b = _row("c1", 4900, 7000, 5), _row("c1", 5000, 7000, 5)
+    assert best_per_copy([a, b]) == [b]
+
+
+def test_best_per_copy_tie_smaller_del_start():
+    # Same alt and overlap (both 1950/2000 = 0.975): smaller del_start wins.
+    a, b = _row("c1", 5050, 7000, 5), _row("c1", 5000, 6950, 5)
+    assert best_per_copy([a, b]) == [b]
+
+
+def test_best_per_copy_leaves_unannotated_rows():
+    u1, u2 = _row(".", 100, 400, 3), _row(".", 100, 400, 2)
+    c = _row("c1", 5000, 7000, 5)
+    assert best_per_copy([u1, c, u2]) == [u1, c, u2]

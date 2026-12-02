@@ -32,7 +32,9 @@ annotated copies at reciprocal overlap (:func:`match_copies`) and genotyped
 with L5's :func:`~RelocaTE3.longread.genotype.wilson_interval` and
 :func:`~RelocaTE3.longread.genotype.classify` (:func:`genotype_absences`):
 alt reads are the cluster's reads, ref reads those aligned continuously
-across the copy (:func:`count_copy_ref_reads`).
+across the copy (:func:`count_copy_ref_reads`). Deletions longer than
+``max_del`` (default 50 kb) are dropped as large SVs, and when several
+clusters match one copy :func:`best_per_copy` keeps one row for it.
 
 Coordinates are 0-based half-open on the reference; query coordinates are
 in read orientation and count hard clips (as in
@@ -60,6 +62,7 @@ from RelocaTE3.longread.refte import RefCopy
 
 MIN_MAPQ = 20
 MIN_DEL = 50
+MAX_DEL = 50_000
 MERGE_DIST = 20
 MIN_PIECE = 10
 MAX_QUERY_GAP = 50
@@ -67,7 +70,7 @@ MIN_OVERLAP = 0.8
 
 STATS_KEYS = (
     "records", "unmapped", "secondary", "no_cigar", "skipped_mapq", "cigar",
-    "split", "split_duplicate", "buffered_reads",
+    "split", "split_duplicate", "buffered_reads", "too_long",
 )  # fmt: skip
 
 _REF_OPS = frozenset(
@@ -158,10 +161,16 @@ def deletion_spans(
     return [(s, e) for s, e in groups if e - s >= min_del]
 
 
+def _short_enough(spans: Iterable[tuple[int, int]],
+                  max_del: int | None) -> list[tuple[int, int]]:  # fmt: skip
+    return [(s, e) for s, e in spans if max_del is None or e - s <= max_del]
+
+
 def deletions_from_alignment(
     aln: pysam.AlignedSegment,
     *,
     min_del: int = MIN_DEL,
+    max_del: int | None = MAX_DEL,
     merge_dist: int = MERGE_DIST,
     min_piece: int = MIN_PIECE,
 ) -> list[DeletionEvidence]:
@@ -170,6 +179,8 @@ def deletions_from_alignment(
     Args:
         aln: A mapped alignment with a CIGAR.
         min_del: Shortest merged span kept.
+        max_del: Longest merged span kept (None: no limit); applied after
+            merging.
         merge_dist: Largest reference gap between two merged pieces.
         min_piece: Shortest ``D`` op that is a piece.
 
@@ -183,7 +194,7 @@ def deletions_from_alignment(
         DeletionEvidence(
             aln.query_name, aln.reference_name, s, e, "cigar", aln.mapping_quality
         )
-        for s, e in spans
+        for s, e in _short_enough(spans, max_del)
     ]
 
 
@@ -220,6 +231,7 @@ def split_deletions(
     placements_of_one_read: Iterable[PlacementRecord],
     *,
     min_del: int = MIN_DEL,
+    max_del: int | None = MAX_DEL,
     max_query_gap: int = MAX_QUERY_GAP,
 ) -> list[DeletionEvidence]:
     """Split-read deletions between the alignments of one read.
@@ -233,6 +245,8 @@ def split_deletions(
     Args:
         placements_of_one_read: All kept records of one read.
         min_del: Shortest reference gap reported.
+        max_del: Longest reference gap reported (None: no limit); applied
+            after pairing, so it never changes which records pair.
         max_query_gap: Largest read gap or overlap between the pair.
 
     Returns:
@@ -260,6 +274,8 @@ def split_deletions(
             if j not in best or rank(i) > rank(best[j][0]):
                 best[j] = (i, start, end)
         for j, (i, start, end) in best.items():
+            if max_del is not None and end - start > max_del:
+                continue
             a, b = group[i], group[j]
             out.append(DeletionEvidence(a.read_id, a.locus.sequence_id, start,
                                         end, "split", min(a.mapq, b.mapq)))  # fmt: skip
@@ -273,6 +289,7 @@ def collect_deletions(
     reference_fasta: str | os.PathLike[str] | None = None,
     min_mapq: int = MIN_MAPQ,
     min_del: int = MIN_DEL,
+    max_del: int | None = MAX_DEL,
     merge_dist: int = MERGE_DIST,
     min_piece: int = MIN_PIECE,
     max_query_gap: int = MAX_QUERY_GAP,
@@ -287,7 +304,9 @@ def collect_deletions(
     split pairing, done after the pass. When a read gives the same
     ``(sequence, start, end)`` as both ``cigar`` and ``split`` the
     ``cigar`` one is kept; identical evidence (e.g. a CIGAR deletion seen
-    in two overlapping alignments of one read) is kept once.
+    in two overlapping alignments of one read) is kept once. Deletions
+    longer than ``max_del`` are then dropped (large SVs or mapping
+    artefacts, not TE copies).
 
     Args:
         bam: BAM, or CRAM when the suffix is ``.cram``; read in file order,
@@ -295,13 +314,15 @@ def collect_deletions(
         reference_fasta: Reference FASTA; required to decode a CRAM.
         min_mapq: Lowest MAPQ kept.
         min_del: Shortest deletion kept (merged span or reference gap).
+        max_del: Longest deletion kept (None: no limit).
         merge_dist: Largest reference gap between merged CIGAR pieces.
         min_piece: Shortest ``D`` op that is a CIGAR piece.
         max_query_gap: Largest read gap or overlap of a split pair.
         stats: If given, counts ``records``, ``unmapped``, ``secondary``,
             ``no_cigar``, ``skipped_mapq``, ``cigar``, ``split`` (kept),
             ``split_duplicate`` (split evidence dropped for a matching
-            CIGAR deletion) and ``buffered_reads`` are added.
+            CIGAR deletion), ``buffered_reads`` and ``too_long`` (distinct
+            evidence longer than ``max_del``, dropped) are added.
 
     Returns:
         Evidence sorted by ``(sequence, start, end, read_id, kind)``.
@@ -340,6 +361,7 @@ def collect_deletions(
                     counts["skipped_mapq"] += 1
                     continue
                 for d in deletions_from_alignment(seg, min_del=min_del,
+                                                  max_del=None,
                                                   merge_dist=merge_dist,
                                                   min_piece=min_piece):  # fmt: skip
                     _keep(found, d)
@@ -350,13 +372,17 @@ def collect_deletions(
                     )
         counts["buffered_reads"] = len(buffered)
         for recs in buffered.values():
-            for d in split_deletions(recs, min_del=min_del,
+            for d in split_deletions(recs, min_del=min_del, max_del=None,
                                      max_query_gap=max_query_gap):  # fmt: skip
                 if (d.read_id, d.sequence_id, d.start, d.end, "cigar") in found:
                     counts["split_duplicate"] += 1
                     continue
                 _keep(found, d)
         out = sorted(found.values(), key=_order)
+        if max_del is not None:
+            kept = [d for d in out if d.end - d.start <= max_del]
+            counts["too_long"] = len(out) - len(kept)
+            out = kept
         counts["cigar"] = sum(d.kind == "cigar" for d in out)
         counts["split"] = len(out) - counts["cigar"]
         return out
@@ -703,3 +729,34 @@ def genotype_absences(
     if stats is not None:
         stats.update(counts)
     return out
+
+
+def best_per_copy(rows: Iterable[RefAbsence]) -> list[RefAbsence]:
+    """Keep one row per annotated copy when several clusters matched it.
+
+    Among the rows of one ``copy_id`` the kept row has the most alt reads;
+    ties go to the larger reciprocal overlap of the deletion and the copy
+    (``min(overlap / deletion length, overlap / copy length)``), then the
+    smaller ``del_start``. Unannotated rows (copy id ``.``) are all kept.
+
+    Args:
+        rows: Rows from :func:`genotype_absences`.
+
+    Returns:
+        The kept rows in their input order.
+    """
+    rows = list(rows)
+
+    def rank(r: RefAbsence) -> tuple[int, float, int]:
+        ov = min(r.del_end, r.copy_end) - max(r.del_start, r.copy_start)
+        recip = max(0, ov) / max(r.del_end - r.del_start, r.copy_end - r.copy_start)
+        return (r.alt_reads, recip, -r.del_start)
+
+    best: dict[str, int] = {}
+    for i, r in enumerate(rows):
+        if r.copy_id == NO_COPY:
+            continue
+        if r.copy_id not in best or rank(r) > rank(rows[best[r.copy_id]]):
+            best[r.copy_id] = i
+    keep = set(best.values())
+    return [r for i, r in enumerate(rows) if r.copy_id == NO_COPY or i in keep]
