@@ -938,6 +938,49 @@ def test_lr_place_ref_te_non_te_class_needs_include_flag(
     assert [s.call.filters for s in sites] == [filters]
 
 
+def test_lr_place_records_family_map_and_non_te_in_metadata(tmp_path: Path) -> None:
+    bed = _ref_bed(tmp_path, "chr1\t19900\t19970\tsynTE\t0\t+")
+    meta, _ = _place_with_bed(tmp_path, bed)
+    assert (meta["ref_te_family_map_sha256"], meta["ref_te_include_non_te"]) == (
+        "none", "no")  # fmt: skip
+    fmap = tmp_path / "map.tsv"
+    fmap.write_text("X\tsynTE\n")
+    other = tmp_path / "b"
+    other.mkdir()
+    meta, _ = _place_with_bed(other, bed, "--family-map", str(fmap),
+                              "--include-non-te")  # fmt: skip
+    assert (meta["ref_te_family_map_sha256"], meta["ref_te_include_non_te"]) == (
+        annotation_sha256(fmap), "yes")  # fmt: skip
+
+
+def test_lr_place_warns_when_no_site_family_is_annotated(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The only copy is of family Other; the clip-only synTE site has no
+    # same-family copy anywhere.
+    caplog.set_level("INFO")
+    _place_with_bed(tmp_path, _ref_bed(tmp_path, "chr2\t1\t70\tOther\t0\t+"))
+    assert (
+        "ref_te_annotation: 0 of 1 site families have a same-family annotated copy"
+    ) in caplog.text
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert [r.getMessage() for r in warnings] == [
+        "no site family matches an annotation family; did you pass "
+        "--family-map?"]  # fmt: skip
+
+
+def test_lr_place_no_family_warning_when_a_family_matches(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A synTE copy on another sequence: the family matches, nothing flagged.
+    caplog.set_level("INFO")
+    _place_with_bed(tmp_path, _ref_bed(tmp_path, "chr2\t1\t70\tsynTE\t0\t+"))
+    assert (
+        "ref_te_annotation: 1 of 1 site families have a same-family annotated copy"
+    ) in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
 def test_lr_place_without_annotation_has_no_ref_te_metadata(tmp_path: Path) -> None:
     out = tmp_path / "o"
     assert main(["lr-place", "--sample", "S", "-o", str(out),
@@ -945,6 +988,8 @@ def test_lr_place_without_annotation_has_no_ref_te_metadata(tmp_path: Path) -> N
     meta, _ = read_sites(out / "S.sites.tsv.gz")
     assert "ref_te_annotation" not in meta
     assert "ref_te_annotation_sha256" not in meta
+    assert "ref_te_family_map_sha256" not in meta
+    assert "ref_te_include_non_te" not in meta
 
 
 @pytest.mark.parametrize("extra", [["--ref-te-annotation-format", "bed"],

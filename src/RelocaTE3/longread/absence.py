@@ -712,7 +712,10 @@ def count_copy_ref_reads(
     as in :func:`deletion_spans`) overlapping ``[copy.start, copy.end)``.
     Reads in ``alt_reads`` never count. Insertions and deletions outside
     the copy do not disqualify a read. A very long copy has fewer ref reads
-    (reads stopping inside it do not count).
+    (reads stopping inside it do not count); a copy longer than the reads
+    has none, and in :func:`genotype_absences` no eligible alt reads
+    either, so its row is ``other`` with the evidence only in
+    ``alt_reads_raw``.
 
     Args:
         bam: Coordinate-sorted, indexed BAM/CRAM.
@@ -752,9 +755,15 @@ def genotype_absences(
     error_rate: float = ERROR_RATE,
     somatic_af: float = SOMATIC_AF,
     min_depth: int = MIN_DEPTH,
+    min_unannotated_support: int = 1,
     stats: dict[str, int] | None = None,
 ) -> list[RefAbsence]:
     """Genotype each matched (cluster, copy) row and each unmatched cluster.
+
+    An unmatched cluster (copy None) with fewer than
+    ``min_unannotated_support`` distinct reads is dropped before any ref
+    reads are counted (``lr-absence`` passes the read type's
+    ``default_min_support``); matched rows are never dropped.
 
     Ref reads are counted as in :func:`count_copy_ref_reads` over the copy,
     excluding all the cluster's reads. A ref read must span the copy plus
@@ -777,7 +786,9 @@ def genotype_absences(
     it were a copy, so its AF is still meaningful, but class
     ``unannotated_deletion``, ``genotype_lr`` 0.0 and ``.``/0 copy fields.
     Regions are read from one open file in ``(sequence, start)`` order.
-    ``n_cigar``/``n_split`` count all the cluster's reads.
+    ``n_cigar``/``n_split`` count all the cluster's reads. A copy longer
+    than every read leaves neither alt nor ref reads eligible (depth 0):
+    class ``other``, the evidence only in ``alt_reads_raw``.
 
     Args:
         matches: Rows from :func:`match_copies` (after
@@ -792,19 +803,32 @@ def genotype_absences(
         error_rate: Per-read error rate for :func:`classify`.
         somatic_af: Somatic allele fraction for :func:`classify`.
         min_depth: Fewest reads to classify; below it the class is ``other``.
+        min_unannotated_support: Fewest distinct reads of an unmatched
+            cluster for it to get a row (default 1: every one).
         stats: If given, ``absences`` (rows), ``depth_zero``, ``low_depth``
             (depth below ``min_depth``), ``alt_ineligible`` (alt reads too
-            short to be ref reads) and a count per class are added.
+            short to be ref reads), ``unannotated_dropped`` (unmatched
+            clusters below ``min_unannotated_support``) and a count per
+            class are added.
 
     Returns:
-        One :class:`RefAbsence` per row, in the input order.
+        One :class:`RefAbsence` per row not dropped, in the input order.
 
     Raises:
-        ValueError: If a parameter fails :func:`check_params`, or a
-            sequence is not in the alignment file.
+        ValueError: If a parameter fails :func:`check_params`,
+            ``min_unannotated_support`` is below 1, or a sequence is not in
+            the alignment file.
     """
     check_params(error_rate=error_rate, somatic_af=somatic_af,
                  min_depth=min_depth, min_mapq=min_mapq)  # fmt: skip
+    if min_unannotated_support < 1:
+        raise ValueError("min_unannotated_support must be at least 1, got "
+                         f"{min_unannotated_support}")  # fmt: skip
+    n_in = len(matches)
+    matches = [(cl, copy) for cl, copy in matches
+               if copy is not None
+               or len(set(cl.read_ids)) >= min_unannotated_support]  # fmt: skip
+    dropped = n_in - len(matches)
 
     def region(i: int) -> tuple[str, int, int]:
         cl, copy = matches[i]
@@ -825,7 +849,9 @@ def genotype_absences(
                 min_del=min_del, merge_dist=merge_dist, min_piece=min_piece,
                 alt_reads=set(matches[i][0].read_ids)))  # fmt: skip
     counts = dict.fromkeys(("absences", "depth_zero", "low_depth",
-                            "alt_ineligible", *ABSENCE_GENOTYPES), 0)  # fmt: skip
+                            "alt_ineligible", "unannotated_dropped",
+                            *ABSENCE_GENOTYPES), 0)  # fmt: skip
+    counts["unannotated_dropped"] = dropped
     out = []
     for (cl, copy), ref, n in zip(matches, refs, need):
         raw = len(cl.read_ids)

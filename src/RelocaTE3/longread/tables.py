@@ -812,6 +812,7 @@ def write_ref_absences(
     reference_id: str,
     annotation: str,
     annotation_sha256: str,
+    extra_meta: Mapping[str, str] | None = None,
 ) -> int:
     """Write absences to a new ``lr-ref-absence`` v1 TSV.gz file.
 
@@ -827,6 +828,9 @@ def write_ref_absences(
             line.
         annotation_sha256: SHA-256 of the annotation file, recorded in the
             schema line.
+        extra_meta: Further ``key=value`` pairs for the schema line (e.g.
+            lr-absence's ``families``, ``family_map_sha256``,
+            ``include_non_te``).
 
     Returns:
         Number of rows written.
@@ -840,7 +844,8 @@ def write_ref_absences(
     return _write_table(path, REF_ABSENCE_SCHEMA, REF_ABSENCE_COLUMNS, rows,
                         _ref_absence_fields, read_type, reference_id,
                         {"annotation": annotation,
-                         "annotation_sha256": annotation_sha256})  # fmt: skip
+                         "annotation_sha256": annotation_sha256,
+                         **(extra_meta or {})})  # fmt: skip
 
 
 def read_ref_absences(

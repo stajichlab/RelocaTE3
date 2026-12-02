@@ -28,9 +28,14 @@ Each stage reads the previous stage's file and writes one file into
   sites of clip-only calls inside a same-family annotated copy or within
   the merge window of its start or end get the filter ``ref_te_boundary``
   (place.py rule 19, applied before dedup so a flagged site never wins
-  it; spanning calls are never flagged), and the annotation's name and
-  sha256 go into the sites
-  metadata (``ref_te_annotation``, ``ref_te_annotation_sha256``).
+  it; spanning calls are never flagged; a genuine clip-only insertion
+  nested in a same-family reference copy is flagged too), and the
+  annotation's name and sha256, the family map's sha256 (``none``
+  without one) and ``--include-non-te`` go into the sites metadata
+  (``ref_te_annotation``, ``ref_te_annotation_sha256``,
+  ``ref_te_family_map_sha256``, ``ref_te_include_non_te`` ``yes``/``no``).
+  It logs how many site families have a same-family copy and warns when
+  none does while there are clip-only sites (a missing ``--family-map``).
 - ``lr-genotype``: sites + clusters + signatures + BAM/CRAM ->
   ``<sample>.genotypes.tsv.gz`` (alt and ref reads, allele fraction with a
   Wilson interval, genotype class; the sites' consensus engine in the
@@ -49,9 +54,12 @@ Each stage reads the previous stage's file and writes one file into
   ``.out`` anywhere in the path, case-insensitive);
   refused if both match; removed afterwards) and passed to
   ``write_insertion_tiers``, so ``.all`` drops one-sided rows within 3 bp
-  of a copy boundary (RelocaTE2's rule, over every annotated row as
-  RelocaTE2 reads the whole RepeatMasker ``.out``; ``--te-only`` skips the
-  non-TE classes); without it ``.all`` equals ``.raw``. ``.gff`` is the tiers' headline set and must equal
+  (effectively ~5 bp: boundaries are marked ±2 bp, then compared with
+  distance 3; RelocaTE2 behaviour) of a copy boundary, of any family
+  (RelocaTE2's rule, over every annotated row as RelocaTE2 reads the
+  whole RepeatMasker ``.out``; ``--te-only`` skips the non-TE classes;
+  ``--family-map`` is accepted for symmetry but this rule ignores family);
+  without it ``.all`` equals ``.raw``. ``.gff`` is the tiers' headline set and must equal
   ``.all.gff``. ``--ref-absence`` (an ``lr-absence`` table with the
   genotypes' reference id; the read type is not checked) adds ``<target>.<te-name>.ref_absence.txt``,
   its homozygous and heterozygous copies. ``--target`` defaults to ``ALL`` and
@@ -75,6 +83,11 @@ Separate from the eight insertion stages:
   if given, must agree), else from ``--read-type``/``--reference-id``.
   Deletions over copies of non-TE RepeatMasker classes (Simple_repeat,
   Satellite, RNA classes, ...) are dropped unless ``--include-non-te``.
+  Deletions matching no copy with fewer distinct reads than
+  ``--min-unannotated-support`` (default: the read type's
+  ``default_min_support``) are dropped before genotyping. The metadata
+  records ``families`` (comma list or ``all``), ``family_map_sha256``
+  (``none`` without one) and ``include_non_te`` (``yes``/``no``).
   The BAM/CRAM must have an index (``.bai``/``.csi``/``.crai``, found by
   :func:`~RelocaTE3.longread.align.find_index`), checked before the
   evidence pass.
@@ -121,8 +134,8 @@ from RelocaTE3.longread.genotype import (
     genotype_sites,
 )  # fmt: skip
 from RelocaTE3.longread.model import (
-    ABSENCE_GENOTYPES, GENOTYPES, NO_COPY, FilterReason, Reference, ReadType,
-    TeHit,
+    ABSENCE_GENOTYPES, GENOTYPES, NO_COPY, CallTier, FilterReason, Reference,
+    ReadType, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
     place_calls, write_insert_fasta,
@@ -553,9 +566,11 @@ def _read_ref_te(annotation: Path, args: argparse.Namespace, *,
                  include_non_te: bool) -> tuple[list, dict[str, str]]:  # fmt: skip
     """Read the reference TE copies; return them and the sites metadata."""
     family_map = None
+    map_sha = "none"
     if args.family_map is not None:
-        family_map = read_family_map(
-            _require_file(Path(args.family_map), "family map"))  # fmt: skip
+        map_path = _require_file(Path(args.family_map), "family map")
+        family_map = read_family_map(map_path)
+        map_sha = annotation_sha256(map_path)
     ann_stats: dict[str, int] = {}
     copies = read_annotation(annotation, fmt=args.ref_te_annotation_format,
                              family_map=family_map,
@@ -566,7 +581,28 @@ def _read_ref_te(annotation: Path, args: argparse.Namespace, *,
              sha)  # fmt: skip
     _log_non_te(ann_stats["non_te_skipped"], include_non_te)
     return copies, {"ref_te_annotation": annotation.name,
-                    "ref_te_annotation_sha256": sha}  # fmt: skip
+                    "ref_te_annotation_sha256": sha,
+                    "ref_te_family_map_sha256": map_sha,
+                    "ref_te_include_non_te": "yes" if include_non_te else "no"}  # fmt: skip
+
+
+def _log_family_overlap(sites: Iterable, copies: Iterable) -> None:
+    """Log how many site families have a same-family annotated copy.
+
+    A site's family is the first of its ``families``, else its call
+    family. Warns when none does while there are clip-only (non-spanning)
+    sites, which ``ref_te_boundary`` could then never flag: the annotation
+    and the TE library usually name families differently.
+    """
+    sites = list(sites)
+    annotated = {c.family for c in copies}
+    families = {s.families[0] if s.families else s.call.family for s in sites}
+    matched = len(families & annotated)
+    log.info("ref_te_annotation: %d of %d site families have a same-family "
+             "annotated copy", matched, len(families))  # fmt: skip
+    if matched == 0 and any(s.call.tier is not CallTier.SPANNING for s in sites):
+        log.warning("no site family matches an annotation family; did you "
+                    "pass --family-map?")  # fmt: skip
 
 
 def cmd_lr_place(args: argparse.Namespace) -> int:
@@ -615,6 +651,7 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
             merge_window=window, stats=stats, ref_copies=copies,
         )  # fmt: skip
         if copies is not None:
+            _log_family_overlap(sites, copies)
             n_flag = sum(FilterReason.REF_TE_BOUNDARY in s.call.filters for s in sites)
             log.info("ref_te_boundary: %d of %d sites flagged (%d annotated "
                      "copies, window %d bp)", n_flag, len(sites), len(copies),
@@ -874,7 +911,7 @@ def cmd_lr_export(args: argparse.Namespace) -> int:
                 n_all = len(_read_lines(staging / f"{stem}.all.txt"))
                 log.info(".all tier: %d of %d rows dropped by the reference TE "
                          "boundary rule (one-sided, within 3 bp of a copy "
-                         "boundary; %d copies)", n_raw - n_all, n_raw,
+                         "boundary, effectively ~5 bp; %d copies)", n_raw - n_all, n_raw,
                          len(copies))  # fmt: skip
             if tiers["final"].read_bytes() != tiers["all"].read_bytes():
                 raise RuntimeError(f"headline GFF {stem}.gff differs from "
@@ -938,6 +975,9 @@ def _absence_params(args: argparse.Namespace) -> set[str] | None:
                          f"{args.cluster_window}")  # fmt: skip
     if args.flank < 0:
         raise ValueError(f"--flank must be at least 0, got {args.flank}")
+    if args.min_unannotated_support is not None and args.min_unannotated_support < 1:
+        raise ValueError("--min-unannotated-support must be at least 1, got "
+                         f"{args.min_unannotated_support}")  # fmt: skip
     if args.families is None:
         return None
     families = {f.strip() for f in args.families.split(",") if f.strip()}
@@ -1008,9 +1048,11 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
             _require_file(Path(args.genome), "genome FASTA")
         annotation = _require_file(Path(args.annotation), "TE annotation")
         family_map = None
+        map_sha = "none"
         if args.family_map is not None:
-            family_map = read_family_map(
-                _require_file(Path(args.family_map), "family map"))  # fmt: skip
+            map_path = _require_file(Path(args.family_map), "family map")
+            family_map = read_family_map(map_path)
+            map_sha = annotation_sha256(map_path)
         _refuse_existing(out, Path(f"{out}.partial"))
         read_type, reference_id = _absence_origin(bam, args.read_type,
                                                   args.reference_id)  # fmt: skip
@@ -1020,6 +1062,14 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
             log.info("cluster window %d bp (default for %s)", window, read_type)
         else:
             log.info("cluster window %d bp (--cluster-window)", window)
+        min_unannotated = args.min_unannotated_support
+        if min_unannotated is None:
+            min_unannotated = read_type.default_min_support
+            log.info("min unannotated support %d reads (default for %s)",
+                     min_unannotated, read_type)  # fmt: skip
+        else:
+            log.info("min unannotated support %d reads "
+                     "(--min-unannotated-support)", min_unannotated)  # fmt: skip
         log.info("absence parameters: min_mapq=%d min_del=%d max_del=%d "
                  "min_overlap=%g flank=%d error_rate=%g somatic_af=%g "
                  "min_depth=%d families=%s", args.min_mapq, args.min_del,
@@ -1053,11 +1103,17 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
             matches, bam, reference_fasta=args.genome, flank=args.flank,
             min_mapq=args.min_mapq, min_del=args.min_del,
             error_rate=args.error_rate, somatic_af=args.somatic_af,
-            min_depth=args.min_depth, stats=gt_stats,
+            min_depth=args.min_depth, min_unannotated_support=min_unannotated,
+            stats=gt_stats,
         )  # fmt: skip
         counts.records_out = write_ref_absences(
             out, rows, read_type=read_type, reference_id=reference_id,
             annotation=annotation.name, annotation_sha256=sha,
+            extra_meta={
+                "families": ",".join(sorted(families)) if families else "all",
+                "family_map_sha256": map_sha,
+                "include_non_te": "yes" if args.include_non_te else "no",
+            },
         )  # fmt: skip
     by_class = Counter(r.genotype for r in rows)
     matched = sum(r.copy_id != NO_COPY for r in rows)
@@ -1233,8 +1289,10 @@ def _menu_lr_place(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                         "RepeatMasker GFF3 or BED, plain or gzipped): "
                         "sites of clip-only calls inside a same-family copy "
                         "or within the merge window of its start or end get "
-                        "the filter ref_te_boundary (spanning calls are never "
-                        "flagged)")  # fmt: skip
+                        "the filter ref_te_boundary; this also flags a "
+                        "genuine clip-only "
+                        "insertion nested in a same-family reference copy "
+                        "(spanning calls are never flagged)")  # fmt: skip
     parser.add_argument("--ref-te-annotation-format", choices=FORMATS,
                         default=None,
                         help="Annotation format (default: from the extension "
@@ -1301,8 +1359,10 @@ def _menu_lr_export(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                         help="Reference TE annotation (RepeatMasker .out, "
                         "RepeatMasker GFF3 or BED, plain or gzipped): the "
                         ".all tier (and the headline .gff and .high_conf) "
-                        "drops one-sided calls within 3 bp of a copy start or "
-                        "end, RelocaTE2's boundary rule over all annotated "
+                        "drops one-sided calls within 3 bp (effectively ~5 "
+                        "bp: boundaries are marked ±2 bp, then compared with "
+                        "distance 3; RelocaTE2 behaviour) of a copy start or "
+                        "end of any family, RelocaTE2's boundary rule over all annotated "
                         "rows (non-TE classes included unless --te-only); "
                         "without it the .all tier equals .raw")  # fmt: skip
     parser.add_argument("--ref-te-annotation-format", choices=FORMATS,
@@ -1311,8 +1371,9 @@ def _menu_lr_export(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                         ".out, .gff/.gff3, .bed, optionally + .gz)")  # fmt: skip
     parser.add_argument("--family-map", default=None, metavar="TSV",
                         help="Two-column TSV of repeat name -> family for the "
-                        "annotation; names it lacks use the first word of "
-                        "the name")  # fmt: skip
+                        "annotation; accepted for symmetry with lr-place and "
+                        "lr-absence, but the RelocaTE2 tier rule ignores "
+                        "family, so it does not change the output")  # fmt: skip
     parser.add_argument("--te-only", action="store_true",
                         help="Skip annotated copies of non-TE RepeatMasker "
                         "classes (Simple_repeat, Low_complexity, Satellite, "
@@ -1379,6 +1440,11 @@ def _menu_lr_absence(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument("--min-depth", type=int, default=MIN_DEPTH,
                         help="Fewest alt + ref reads to classify; fewer gives "
                         "'other'")  # fmt: skip
+    parser.add_argument("--min-unannotated-support", type=int, default=None,
+                        help="Fewest distinct reads of a deletion matching no "
+                        "copy for an unannotated_deletion row; fewer are "
+                        "dropped (default: 2 for hifi/ont-hq, 3 for ont/clr, "
+                        "from the read type)")  # fmt: skip
     parser.set_defaults(func=cmd_lr_absence)
     return parser
 
@@ -1448,7 +1514,9 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
          "(the short-read names; the sample is the strain column), "
          "the insertion tiers (.raw, .all, .high_conf; with "
          "--ref-te-annotation the .all tier drops one-sided calls within 3 "
-         "bp of an annotated copy boundary, RelocaTE2's rule; without it the "
+         "bp (effectively ~5 bp: boundaries are marked ±2 bp, then compared "
+         "with distance 3; RelocaTE2 behaviour) of an annotated copy "
+         "boundary, RelocaTE2's rule; without it the "
          ".all tier equals .raw), and .characTErized.txt/.gff, which "
          "relocaTE3 cohort reads. With --ref-absence, also "
          "<target>.<te-name>.ref_absence.txt (homozygous and heterozygous "

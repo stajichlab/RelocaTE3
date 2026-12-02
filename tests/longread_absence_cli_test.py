@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import random
+import subprocess
 from pathlib import Path
 
 import pysam
@@ -111,6 +112,7 @@ def test_lr_absence_help(capsys: pytest.CaptureFixture[str]) -> None:
         "--flank",
         "--somatic-af",
         "--include-non-te",
+        "--min-unannotated-support",
     ):
         assert opt in out
 
@@ -235,6 +237,51 @@ def test_lr_absence_nested_non_te_copy_gives_te_row_only(tmp_path: Path) -> None
     assert [r.copy_id for r in rows] == ["c1", "c2"]
 
 
+@pytest.mark.parametrize(("read_type", "n", "extra", "kept"), [
+    ("hifi", 1, [], False),     # hifi default min support 2
+    ("hifi", 3, [], True),
+    ("ont", 2, [], False),      # ont default 3
+    ("hifi", 1, ["--min-unannotated-support", "1"], True),
+])  # fmt: skip
+def test_lr_absence_min_unannotated_support(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, read_type: str, n: int,
+    extra: list[str], kept: bool,
+) -> None:  # fmt: skip
+    # n reads delete [9000, 10000), which no copy matches.
+    bam = _write_bam(tmp_path / "s.lr.bam", [(9000, 10000)], n=n)
+    _sidecar(bam, read_type)
+    bed = _bed(tmp_path / "copies.bed", ["Chr3\t5000\t7000\tGypsy1\t0\t+"])
+    caplog.set_level("INFO")
+    assert main(_args(tmp_path, bam, bed, *extra)) == 0
+    _, rows = _rows(tmp_path)
+    if kept:
+        assert [(r.copy_id, r.alt_reads, r.ref_reads, r.genotype)
+                for r in rows] == [(".", n, 0, "unannotated_deletion")]  # fmt: skip
+        assert "'unannotated_dropped': 0" in caplog.text
+    else:
+        assert rows == []
+        assert "'unannotated_dropped': 1" in caplog.text
+
+
+def test_lr_absence_records_family_options_in_metadata(tmp_path: Path) -> None:
+    bam, bed = _inputs(tmp_path)
+    _sidecar(bam)
+    assert main(_args(tmp_path, bam, bed)) == 0
+    meta, _ = _rows(tmp_path)
+    assert (meta["families"], meta["family_map_sha256"],
+            meta["include_non_te"]) == ("all", "none", "no")  # fmt: skip
+    fmap = tmp_path / "fam.tsv"
+    fmap.write_text("Gypsy1\tGYPSY\nCopia1\tCOPIA\n")
+    out2 = tmp_path / "two"
+    out2.mkdir()
+    assert main(_args(out2, bam, bed, "--family-map", str(fmap), "--families",
+                      "GYPSY, COPIA", "--include-non-te")) == 0  # fmt: skip
+    meta, _ = _rows(out2)
+    assert (meta["families"], meta["family_map_sha256"],
+            meta["include_non_te"]) == (
+        "COPIA,GYPSY", annotation_sha256(fmap), "yes")  # fmt: skip
+
+
 @pytest.mark.parametrize("index", [".bam.bai", ".bai"])
 def test_lr_absence_needs_bam_index(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, index: str
@@ -286,6 +333,7 @@ def test_lr_absence_refuses_existing_partial(tmp_path: Path) -> None:
         (["--cluster-window", "-1"], "--cluster-window"),
         (["--flank", "-1"], "--flank"),
         (["--families", " , "], "--families"),
+        (["--min-unannotated-support", "0"], "--min-unannotated-support"),
     ],
 )
 def test_lr_absence_bad_params_refused_before_reading(
@@ -388,9 +436,11 @@ def _fastq(path: Path, reads: list[tuple[str, str]]) -> Path:
     return path
 
 
-def _e2e(tmp_path: Path, deleted: tuple[int, int], n_alt: int, n_ref: int):
+def _e2e(tmp_path: Path, deleted: tuple[int, int], n_alt: int, n_ref: int,
+         *, cram: bool = False):  # fmt: skip
     """Align reads from a sample genome missing ``deleted`` (and ``n_ref``
-    reads from the reference across the copy), then run lr-absence."""
+    reads from the reference across the copy), then run lr-absence (on a
+    CRAM made from the BAM with ``cram``; its sidecar is the BAM's)."""
     rng = random.Random(7)
     ref = _random_seq(REF_LEN, rng)
     fa = tmp_path / "ref.fa"
@@ -406,14 +456,32 @@ def _e2e(tmp_path: Path, deleted: tuple[int, int], n_alt: int, n_ref: int):
     out = tmp_path / "o"
     assert main(["lr-align", "--sample", "S", "-o", str(out), "--genome", str(fa),
                  "--read-type", "hifi", "--reads", str(fq)]) == 0  # fmt: skip
+    aln, extra = out / "S.lr.bam", []
+    if cram:
+        aln = out / "S.lr.cram"  # sidecar S.lr.meta.tsv, as for the BAM
+        subprocess.run(["samtools", "view", "-C", "-T", str(fa), "-o", str(aln),
+                        str(out / "S.lr.bam")], check=True)  # fmt: skip
+        subprocess.run(["samtools", "index", str(aln)], check=True)
+        extra = ["--genome", str(fa)]
     assert main(["lr-absence", "--sample", "S", "-o", str(out),
-                 "--bam", str(out / "S.lr.bam"), "--annotation", str(bed)]) == 0  # fmt: skip
+                 "--bam", str(aln), "--annotation", str(bed), *extra]) == 0  # fmt: skip
     return _rows(tmp_path)
 
 
 @needs_tools
 def test_e2e_homozygous_absence(tmp_path: Path) -> None:
     meta, rows = _e2e(tmp_path, COPY, n_alt=10, n_ref=0)
+    assert (meta["read_type"], meta["reference_id"]) == ("hifi", "ref")
+    (row,) = rows
+    assert row.copy_id == "Chr1:12001-14000:Gypsy1_LTR"
+    assert row.genotype == "homozygous"
+    assert row.alt_reads >= 8 and row.ref_reads == 0
+    assert abs(row.del_start - COPY[0]) <= 10 and abs(row.del_end - COPY[1]) <= 10
+
+
+@needs_tools
+def test_e2e_homozygous_absence_from_cram(tmp_path: Path) -> None:
+    meta, rows = _e2e(tmp_path, COPY, n_alt=10, n_ref=0, cram=True)
     assert (meta["read_type"], meta["reference_id"]) == ("hifi", "ref")
     (row,) = rows
     assert row.copy_id == "Chr1:12001-14000:Gypsy1_LTR"

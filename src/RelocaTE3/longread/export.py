@@ -119,8 +119,11 @@ all_nonref_insert order and tier GFF
     makes. With ``lr-export --ref-te-annotation`` the copies are passed to
     ``write_insertion_tiers`` as a BED, so its ``.all`` tier (and the
     headline and ``high_conf`` built from it) drops one-sided rows within
-    3 bp of a copy boundary, RelocaTE2's rule (clean_false_positive.py:
-    82-91); without one, ``.all`` equals ``.raw``.
+    3 bp (effectively ~5 bp: boundaries are marked ±2 bp, then compared
+    with distance 3; RelocaTE2 behaviour) of a copy boundary of any family,
+    RelocaTE2's rule (clean_false_positive.py: 82-91); ``--family-map`` is
+    accepted for symmetry but the rule ignores family. Without one,
+    ``.all`` equals ``.raw``.
 
 Reference absences (``lr-export --ref-absence``)
     :func:`ref_absence_lines`: the ``homozygous`` and ``heterozygous``

@@ -661,6 +661,34 @@ def test_genotype_absences_long_copy_af_bias_documented(tmp_path):
     assert short_row.genotype == "heterozygous"
 
 
+def test_genotype_absences_min_unannotated_support(tmp_path):
+    # Unannotated cluster [14000, 14500) with 1 read is dropped at
+    # min_unannotated_support 2 (no row, counted unannotated_dropped); one
+    # with 3 reads is kept and still gets its ref reads (5 crossing
+    # [13900, 14600)). A 1-read matched copy is never dropped.
+    path = tmp_path / "u.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        for a in _crossing("u", 5, 13800, 900):
+            fh.write(a)
+    pysam.index(str(path))
+    one = _cl(14000, 14500, reads=("x",))
+    three = _cl(14000, 14500, reads=("y0", "y1", "y2"))
+    copy_row = (_cl(1000, 2000, reads=("z",)), _copy("c", 1000, 2000))
+    stats: dict[str, int] = {}
+    got = genotype_absences([(one, None), copy_row, (three, None)], path,
+                            min_unannotated_support=2, stats=stats)  # fmt: skip
+    assert [(g.copy_id, g.alt_reads, g.ref_reads, g.genotype) for g in got] == [
+        ("c", 1, 0, "other"), (".", 3, 5, "unannotated_deletion")]  # fmt: skip
+    assert stats["unannotated_dropped"] == 1
+    assert stats["absences"] == 2 and stats["unannotated_deletion"] == 1
+    # Default 1: nothing dropped.
+    stats = {}
+    assert len(genotype_absences([(one, None)], path, stats=stats)) == 1
+    assert stats["unannotated_dropped"] == 0
+    with pytest.raises(ValueError, match="min_unannotated_support"):
+        genotype_absences([], path, min_unannotated_support=0)
+
+
 def test_genotype_absences_cram_needs_reference(tmp_path):
     with pytest.raises(ValueError, match="reference_fasta"):
         genotype_absences([(_cl(1000, 2000), None)], tmp_path / "x.cram")

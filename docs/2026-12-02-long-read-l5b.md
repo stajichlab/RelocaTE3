@@ -1,6 +1,6 @@
 # Long-read L5b: reference-TE absence and the reference-copy filter
 
-**Recorded:** 2026-12-02 12:20 PST
+**Recorded:** 2026-12-02 12:20 PST (final-review fixes added later the same day)
 **Branch:** `feat/long-read-l5b` (worktree `RelocaTE3-lr-l5b`), gate run at `3dfd9cc`
 **Design / plan:** `plans/2026-12-01-long-read-l5b-design.md`, `plans/2026-12-01-long-read-l5b-plan.md`
 
@@ -76,7 +76,8 @@ Gate logs are archived in
 relocaTE3 lr-absence --sample S -o OUT --bam OUT/S.lr.bam \
     --annotation ANNOT.gff3        # .out / .gff3 / .bed; --family-map, --families,
                                    # --include-non-te, --min-del 50, --max-del 50000,
-                                   # --min-overlap 0.8, --flank 100, --min-mapq 20
+                                   # --min-overlap 0.8, --flank 100, --min-mapq 20,
+                                   # --min-unannotated-support (read-type default)
 
 # ref_te_boundary filter: lr-place as before plus
 relocaTE3 lr-place ... --ref-te-annotation ANNOT.gff3 --family-map family_map.tsv
@@ -224,6 +225,31 @@ The full table (every stage and control) is at the end of
   would match the short-read loader's RepeatMasker path hint
   (`repeatmasker|rm|.out`), and refuses if both match.
 
+- **Final-review fixes** (after the gate; see "Final-review fixes" below):
+  `--min-unannotated-support`, family-map visibility in `lr-place` and
+  the metadata of both tables.
+
+## Final-review fixes (after the gate at `3dfd9cc`)
+
+- `lr-absence --min-unannotated-support` (default: the read type's
+  `default_min_support`, 2 for hifi/ont-hq, 3 for ont/clr): unannotated
+  clusters with fewer distinct reads are dropped before genotyping (stats
+  `unannotated_dropped`), so a 1-read deletion no longer costs a ref-read
+  fetch and a row. Matched copies are never dropped. Gate effect: none
+  expected (0 unannotated rows in both gated sets); not re-run.
+- `lr-place --ref-te-annotation` logs how many distinct site families
+  (first of `families`, else the call family) have a same-family copy
+  and warns `no site family matches an annotation family; did you pass
+  --family-map?` when none does while there are clip-only sites.
+- Metadata: sites gain `ref_te_family_map_sha256` (`none` without a map)
+  and `ref_te_include_non_te` (`yes`/`no`); `ref_absence` gains
+  `families` (comma list or `all`), `family_map_sha256`, `include_non_te`.
+  The gate's stale check (`schema_value`, `sed -n "s/^KEY=//p"`) matches
+  the whole key, so the new keys do not affect it.
+- Help/docstrings: the tier rule's "within 3 bp" is effectively ~5 bp;
+  `lr-export --family-map` is accepted for symmetry but ignored by the
+  tier rule.
+
 ## Where the plan and the code differ
 
 - `ref_te_boundary` covers sites inside a same-family copy, not only near
@@ -257,11 +283,19 @@ The full table (every stage and control) is at the end of
   lengths, used by the classifier.
 - The widened flag would also flag a genuine clip-only nested insertion
   into a same-family reference copy (spanning calls unaffected).
+- **Copies longer than the reads** leave neither alt nor ref reads
+  eligible (depth 0): class `other`, the deletion evidence only in
+  `alt_reads_raw`.
+- **Tier-rule cost**: the short-read tier rule (`lr-export
+  --ref-te-annotation`) costs ~71 ms per one-sided row on a whole
+  chromosome annotation (~70 s per 1,000 rows; measured by the reviewer).
+- Whole-genome `lr-absence` cost is not yet measured (follow-up).
 - Family names differ between annotation and TE library; a family map is
   needed for the flag on real data.
 - Evidence-only absence table: no "present" rows.
 - The short-read tier rule's effective distance is ~5 bp (+-2 bp marking
-  plus distance 3) and ignores family (RelocaTE2 behaviour, kept).
+  plus distance 3) and ignores family (RelocaTE2 behaviour, kept);
+  `lr-export --family-map` is accepted for symmetry only.
 - `lr-export --ref-absence` checks only the reference id, not the read
   type.
 - The gate log's `version` line reads `0.3.0rc1.post106+gfb2858c`
