@@ -15,7 +15,10 @@ a ``.`` row for a signature with no hit) and ``lr-calls`` (insertion calls;
 metadata ``consensus_engine``) and ``lr-genotypes`` (the site columns, then
 ``alt_reads``, ``ref_reads``, ``allele_fraction``, ``af_low``, ``af_high``
 (95% Wilson interval), ``genotype`` and ``genotype_lr``; metadata
-``consensus_engine``).
+``consensus_engine``) and ``lr-ref-absence`` (reference TE copies missing
+from the reads, :class:`RefAbsence` fields in order; an unannotated
+deletion has ``.`` copy fields and 0 copy coordinates; metadata
+``annotation`` and ``annotation_sha256``).
 
 ``lr-sites`` columns after the call's: ``breakpoint`` (0-based insertion
 point; TSD = reference[breakpoint - tsd_length : breakpoint]; for a
@@ -46,7 +49,7 @@ from typing import TextIO, TypeVar
 
 from RelocaTE3.longread.model import (
     Call, CallTier, ClipSide, Cluster, FilterReason, Genotype, Locus,
-    Placement, ReadType, Signature, SignatureKind, Site, TeHit,
+    Placement, ReadType, RefAbsence, Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 
 T = TypeVar("T")
@@ -57,6 +60,7 @@ TE_HIT_SCHEMA = "lr-te-hits"
 CALL_SCHEMA = "lr-calls"
 SITE_SCHEMA = "lr-sites"
 GENOTYPE_SCHEMA = "lr-genotypes"
+REF_ABSENCE_SCHEMA = "lr-ref-absence"
 VERSION = 1
 _MAGIC = "#relocate3:"
 _META_KEYS = ("read_type", "reference_id")
@@ -89,6 +93,12 @@ SITE_COLUMNS = (
 GENOTYPE_COLUMNS = (
     *SITE_COLUMNS, "alt_reads", "ref_reads", "allele_fraction", "af_low",
     "af_high", "genotype", "genotype_lr",
+)  # fmt: skip
+REF_ABSENCE_COLUMNS = (
+    "copy_id", "family", "name", "sequence_id", "copy_start", "copy_end",
+    "strand", "del_start", "del_end", "alt_reads", "ref_reads",
+    "allele_fraction", "af_low", "af_high", "genotype", "genotype_lr",
+    "n_cigar", "n_split",
 )  # fmt: skip
 PASS = "PASS"
 EMPTY = "."  # written for an empty tsd, families or split_from
@@ -748,3 +758,102 @@ def read_genotypes(
     """
     return _read_table(path, GENOTYPE_SCHEMA, GENOTYPE_COLUMNS,
                        _genotype_from, ("consensus_engine",))  # fmt: skip
+
+
+def _ref_absence_fields(a: RefAbsence) -> tuple[object, ...]:
+    return (
+        a.copy_id, a.family, a.name, a.sequence_id, a.copy_start, a.copy_end,
+        a.strand, a.del_start, a.del_end, a.alt_reads, a.ref_reads,
+        _fraction(a.allele_fraction), _fraction(a.af_low),
+        _fraction(a.af_high), a.genotype, _fraction(a.genotype_lr),
+        a.n_cigar, a.n_split,
+    )  # fmt: skip
+
+
+def _ref_absence_from(f: list[str]) -> RefAbsence:
+    return RefAbsence(
+        copy_id=f[0],
+        family=f[1],
+        name=f[2],
+        sequence_id=f[3],
+        copy_start=int(f[4]),
+        copy_end=int(f[5]),
+        strand=f[6],
+        del_start=int(f[7]),
+        del_end=int(f[8]),
+        alt_reads=int(f[9]),
+        ref_reads=int(f[10]),
+        allele_fraction=float(f[11]),
+        af_low=float(f[12]),
+        af_high=float(f[13]),
+        genotype=f[14],
+        genotype_lr=float(f[15]),
+        n_cigar=int(f[16]),
+        n_split=int(f[17]),
+    )
+
+
+def write_ref_absences(
+    path: str | os.PathLike[str],
+    rows: Iterable[RefAbsence],
+    *,
+    read_type: ReadType,
+    reference_id: str,
+    annotation: str,
+    annotation_sha256: str,
+) -> int:
+    """Write absences to a new ``lr-ref-absence`` v1 TSV.gz file.
+
+    Columns are the :class:`RefAbsence` fields in order; the four floats
+    have 4 decimals.
+
+    Args:
+        path: Output path; must not exist.
+        rows: Absences to write, consumed once.
+        read_type: Read technology, recorded in the schema line.
+        reference_id: Reference identifier, recorded in the schema line.
+        annotation: Name of the TE annotation file, recorded in the schema
+            line.
+        annotation_sha256: SHA-256 of the annotation file, recorded in the
+            schema line.
+
+    Returns:
+        Number of rows written.
+
+    Raises:
+        FileExistsError: If ``path`` already exists.
+        ValueError: If a field is None or contains a tab or newline, or
+            ``annotation``/``annotation_sha256`` is empty or has a tab or
+            newline.
+    """
+    return _write_table(path, REF_ABSENCE_SCHEMA, REF_ABSENCE_COLUMNS, rows,
+                        _ref_absence_fields, read_type, reference_id,
+                        {"annotation": annotation,
+                         "annotation_sha256": annotation_sha256})  # fmt: skip
+
+
+def read_ref_absences(
+    path: str | os.PathLike[str],
+) -> tuple[dict[str, str], Iterator[RefAbsence]]:
+    """Read an ``lr-ref-absence`` v1 TSV.gz file.
+
+    The schema line and header are checked before returning; rows are
+    streamed by the returned iterator.
+
+    Args:
+        path: Input path.
+
+    Returns:
+        The metadata (``schema``, ``version``, ``read_type``,
+        ``reference_id``, ``annotation``, ``annotation_sha256``) and an
+        iterator over the absences.
+
+    Raises:
+        ValueError: On a wrong schema, unknown version, changed header or
+            missing ``annotation``/``annotation_sha256``; the iterator
+            raises it, naming the line, on a row with the wrong field count
+            or a bad value (including one :class:`RefAbsence` rejects).
+    """
+    return _read_table(path, REF_ABSENCE_SCHEMA, REF_ABSENCE_COLUMNS,
+                       _ref_absence_from,
+                       ("annotation", "annotation_sha256"))  # fmt: skip

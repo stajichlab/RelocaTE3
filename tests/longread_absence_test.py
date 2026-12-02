@@ -1,4 +1,4 @@
-"""Long-read reference-TE absence (L5b): deletion evidence.
+"""Long-read reference-TE absence (L5b): evidence, clusters, genotypes.
 
 Alignments are built with pysam; expected deletions are worked by hand in
 the comments (0-based, end exclusive).
@@ -6,16 +6,23 @@ the comments (0-based, end exclusive).
 
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 
 import pysam
 import pytest
 
 from RelocaTE3.longread.absence import (
-    DeletionEvidence, collect_deletions, deletions_from_alignment,
-    split_deletions,
+    DeletionCluster, DeletionEvidence, cluster_deletions, collect_deletions,
+    count_copy_ref_reads, deletions_from_alignment, genotype_absences,
+    match_copies, split_deletions,
 )  # fmt: skip
+from RelocaTE3.longread.model import ReadType, RefAbsence
 from RelocaTE3.longread.placements import placement_from_segment
+from RelocaTE3.longread.refte import RefCopy
+from RelocaTE3.longread.tables import (
+    REF_ABSENCE_COLUMNS, read_ref_absences, write_ref_absences,
+)  # fmt: skip
 
 HEADER = pysam.AlignmentHeader.from_dict(
     {"HD": {"VN": "1.6", "SO": "coordinate"},
@@ -231,3 +238,258 @@ def test_collect_deletions_min_mapq_option(tmp_path):
 def test_collect_deletions_cram_needs_reference(tmp_path):
     with pytest.raises(ValueError, match="reference_fasta"):
         collect_deletions(tmp_path / "x.cram")
+
+
+# --- cluster_deletions ------------------------------------------------------
+
+
+def _ev(read, start, end, kind="cigar", seq="Chr3"):
+    return DeletionEvidence(read, seq, start, end, kind, 60)
+
+
+def test_cluster_joins_within_window_and_splits_beyond():
+    ev = [
+        _ev("r2", 2010, 2290, "split"),
+        _ev("r1", 2000, 2300),
+        _ev("r1", 2000, 2300, "split"),  # same read twice: one read id
+        _ev("r3", 2200, 2500),  # start 200 from 2000 -> new cluster
+        _ev("r4", 2000, 2300, seq="Chr1"),  # other sequence
+    ]
+    got = cluster_deletions(ev, window=50)
+    # Chr3 first cluster: starts [2000, 2000, 2010] -> lower median 2000;
+    # ends [2290, 2300, 2300] -> 2300. n_cigar = reads with cigar
+    # evidence (r1), n_split = reads with split evidence (r1, r2).
+    assert got == [
+        DeletionCluster("Chr1", 2000, 2300, ("r4",), 1, 0),
+        DeletionCluster("Chr3", 2000, 2300, ("r1", "r2"), 1, 2),
+        DeletionCluster("Chr3", 2200, 2500, ("r3",), 1, 0),
+    ]
+
+
+def test_cluster_end_must_also_be_within_window():
+    got = cluster_deletions([_ev("a", 2000, 2300), _ev("b", 2000, 2400)], window=50)
+    assert [(c.start, c.end) for c in got] == [(2000, 2300), (2000, 2400)]
+
+
+def test_cluster_span_is_lower_median():
+    # Starts 2000, 2010, 2020, 2030 joined one by one against the running
+    # lower median (2000, 2000, 2010); final lower median of four = 2010.
+    ev = [_ev(f"r{i}", 2000 + 10 * i, 3000 + 10 * i) for i in range(4)]
+    assert cluster_deletions(ev, window=40) == [
+        DeletionCluster("Chr3", 2010, 3010, ("r0", "r1", "r2", "r3"), 4, 0)
+    ]
+
+
+# --- match_copies -----------------------------------------------------------
+
+
+def _copy(cid, start, end, seq="Chr3", name="Gypsy1"):
+    return RefCopy(cid, seq, start, end, name, name, "+")
+
+
+def _cl(start, end, seq="Chr3", reads=("a",)):
+    return DeletionCluster(seq, start, end, reads, len(reads), 0)
+
+
+def test_match_exact_copy():
+    c, cp = _cl(5000, 7000), _copy("c1", 5000, 7000)
+    assert match_copies([c], [cp]) == [(c, cp)]
+
+
+def test_match_reciprocal_overlap_threshold():
+    # Cluster [5000,7000) (2000 bp).
+    # p [5300,7000): overlap 1700 -> 0.85 of cluster, 1.0 of copy: match.
+    # q [5500,7000): 1500 -> 0.75 of cluster: no.
+    # r [4000,7000): 2000 -> 1.0 of cluster, 0.667 of copy: no.
+    c = _cl(5000, 7000)
+    p, q, r = _copy("p", 5300, 7000), _copy("q", 5500, 7000), _copy("r", 4000, 7000)
+    assert match_copies([c], [q, r, p]) == [(c, p)]
+
+
+def test_match_overlapping_copies_both_matched_best_first():
+    # Cluster [1000,2050) (1050). a [1000,2000): min(1000/1050, 1) = 0.952;
+    # b [1100,2050): min(950/1050, 1) = 0.905; z and y identical [1000,2050)
+    # at 1.0, tie -> smaller id first.
+    c = _cl(1000, 2050)
+    a, b = _copy("a", 1000, 2000), _copy("b", 1100, 2050)
+    z, y = _copy("z", 1000, 2050), _copy("y", 1000, 2050)
+    assert match_copies([c], [b, z, a, y]) == [(c, y), (c, z), (c, a), (c, b)]
+
+
+def test_match_unmatched_and_other_sequence():
+    c1, c2 = _cl(5000, 7000, seq="Chr9"), _cl(12000, 12500)
+    cp = _copy("c1", 5000, 7000)
+    assert match_copies([c1, c2], [cp]) == [(c1, None), (c2, None)]
+
+
+def test_match_rejects_bad_min_overlap():
+    with pytest.raises(ValueError, match="min_overlap"):
+        match_copies([], [], min_overlap=0.0)
+
+
+# --- count_copy_ref_reads ---------------------------------------------------
+# Copy [5000, 7000), flank 100 -> reads must cover [4900, 7100).
+
+
+def _write_ref_bam(path: Path, extra=()) -> Path:
+    reads = [
+        _aln(4000, [(M, 4000)], name="ref1"),  # [4000, 8000): counted
+        _aln(4500, [(M, 3000)], name="ref1", flag=SUPPLEMENTARY),  # same read
+        _aln(4900, [(M, 2200)], name="ref2"),  # exactly [4900, 7100): counted
+        _aln(4000, [(M, 1000), (D, 2000), (M, 1000)], name="del1"),  # deletion
+        _aln(4000, [(M, 2500)], name="short1"),  # ends 6500, inside the copy
+        _aln(4000, [(M, 4000)], name="alt1"),  # an alt read: excluded
+        _aln(4000, [(M, 4000)], name="low", mapq=10),
+        _aln(4000, [(M, 4000)], name="sec", flag=SECONDARY),
+        _aln(4000, [(M, 2000), (D, 30), (M, 2000)], name="smalldel"),  # 30 < 50
+        # Deletion [4000, 4200) inside the flank but outside the copy.
+        _aln(3000, [(M, 1000), (D, 200), (M, 3000)], name="outdel"),
+        _aln(4901, [(M, 2300)], name="late"),  # starts after 4900
+        _aln(19800, [(M, 200)], name="end1"),  # to the sequence end
+        *extra,
+    ]
+    reads.sort(key=lambda a: a.reference_start)
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        for a in reads:
+            fh.write(a)
+    pysam.index(str(path))
+    return path
+
+
+def test_count_copy_ref_reads(tmp_path):
+    bam = _write_ref_bam(tmp_path / "r.bam")
+    copy = _copy("c1", 5000, 7000)
+    # ref1 (once), ref2, smalldel, outdel.
+    assert count_copy_ref_reads(bam, copy, alt_reads={"alt1"}) == 4
+    assert count_copy_ref_reads(bam, copy, alt_reads=set()) == 5  # + alt1
+
+
+def test_count_copy_ref_reads_clamps_to_sequence_end(tmp_path):
+    bam = _write_ref_bam(tmp_path / "r.bam")
+    # Copy [19950, 20000): window [19850, 20100) clamped to [19850, 20000).
+    assert count_copy_ref_reads(bam, _copy("e", 19950, 20000), alt_reads=set()) == 1
+
+
+# --- genotype_absences ------------------------------------------------------
+
+
+def _crossing(prefix, n, start, length):
+    return [_aln(start, [(M, length)], name=f"{prefix}{i}") for i in range(n)]
+
+
+def test_genotype_absences_classes(tmp_path):
+    # hom: copy [1000,2000), 30 alt, 0 ref. het: [4000,5000), 15 alt, 15
+    # ref. somatic: [8000,9000), 3 alt, 27 ref -> somatic_insertion in L5's
+    # classify, reported as somatic_loss. other: [11000,12000), 1 alt, 29
+    # ref. unannotated: cluster [14000,14500), 2 alt, 5 ref crossing
+    # [13900, 14600).
+    extra = [
+        *_crossing("h", 15, 3800, 1400),
+        *_crossing("s", 27, 7800, 1400),
+        *_crossing("o", 29, 10800, 1400),
+        *_crossing("u", 5, 13800, 900),
+    ]
+    path = tmp_path / "g.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        for a in sorted(extra, key=lambda a: a.reference_start):
+            fh.write(a)
+    pysam.index(str(path))
+
+    def cl(start, end, n):
+        return DeletionCluster("Chr3", start, end,
+                               tuple(f"a{start}_{i}" for i in range(n)), n, 0)  # fmt: skip
+
+    copies = {
+        "hom": _copy("hom", 1000, 2000), "het": _copy("het", 4000, 5000),
+        "soma": _copy("soma", 8000, 9000), "oth": _copy("oth", 11000, 12000),
+    }  # fmt: skip
+    matches = [
+        (cl(4000, 5000, 15), copies["het"]),  # out of position order
+        (cl(1000, 2000, 30), copies["hom"]),
+        (cl(8000, 9000, 3), copies["soma"]),
+        (cl(11000, 12000, 1), copies["oth"]),
+        (cl(14000, 14500, 2), None),
+    ]
+    stats: dict[str, int] = {}
+    got = genotype_absences(matches, path, stats=stats)
+    assert [(g.copy_id, g.alt_reads, g.ref_reads, g.genotype) for g in got] == [
+        ("het", 15, 15, "heterozygous"),
+        ("hom", 30, 0, "homozygous"),
+        ("soma", 3, 27, "somatic_loss"),
+        ("oth", 1, 29, "other"),
+        (".", 2, 5, "unannotated_deletion"),
+    ]
+    het, hom, _, _, un = got
+    assert (het.del_start, het.del_end, het.copy_start, het.copy_end) == (
+        4000, 5000, 4000, 5000)  # fmt: skip
+    assert het.allele_fraction == 0.5
+    assert round(het.af_low, 4) == 0.3315 and round(het.af_high, 4) == 0.6685
+    assert hom.allele_fraction == 1.0 and hom.genotype_lr > 0
+    assert (un.family, un.name, un.strand, un.copy_start, un.copy_end) == (
+        ".", ".", ".", 0, 0)  # fmt: skip
+    assert (un.del_start, un.del_end, un.genotype_lr) == (14000, 14500, 0.0)
+    assert un.allele_fraction == pytest.approx(2 / 7)
+    assert stats["homozygous"] == 1 and stats["unannotated_deletion"] == 1
+    assert stats["absences"] == 5
+
+
+# --- RefAbsence and the lr-ref-absence table -------------------------------
+
+
+def _absences() -> list[RefAbsence]:
+    # Values with at most 4 decimals survive the 4 dp text round trip.
+    return [
+        RefAbsence("c1", "Gypsy1", "Gypsy1_LTR", "Chr3", 5000, 7000, "-",
+                   5001, 6999, 15, 15, 0.5, 0.3315, 0.6685, "heterozygous",
+                   4.5, 10, 5),
+        RefAbsence(".", ".", ".", "Chr3", 0, 0, ".", 14000, 14500, 2, 5,
+                   0.2857, 0.0822, 0.6411, "unannotated_deletion", 0.0, 2, 0),
+    ]  # fmt: skip
+
+
+def test_ref_absence_validation():
+    good = _absences()[0]
+    with pytest.raises(ValueError, match="genotype"):
+        RefAbsence(**{**good.__dict__, "genotype": "somatic_insertion"})
+    with pytest.raises(ValueError, match="copy"):
+        RefAbsence(**{**good.__dict__, "copy_id": "."})
+    with pytest.raises(ValueError, match="copy"):
+        RefAbsence(**{**_absences()[1].__dict__, "copy_id": "c9"})
+    with pytest.raises(ValueError, match="deletion"):
+        RefAbsence(**{**good.__dict__, "del_end": 5001})
+    with pytest.raises(ValueError, match="af_low"):
+        RefAbsence(**{**good.__dict__, "af_low": 0.6})
+
+
+def test_ref_absence_table_round_trip(tmp_path):
+    path = tmp_path / "s.ref_absence.tsv.gz"
+    n = write_ref_absences(path, iter(_absences()), read_type=ReadType.HIFI,
+                           reference_id="ref", annotation="rice.out",
+                           annotation_sha256="ab" * 32)  # fmt: skip
+    assert n == 2
+    meta, rows = read_ref_absences(path)
+    assert meta["schema"] == "lr-ref-absence"
+    assert (meta["read_type"], meta["annotation"]) == ("hifi", "rice.out")
+    assert meta["annotation_sha256"] == "ab" * 32
+    assert list(rows) == _absences()
+    with gzip.open(path, "rt") as fh:
+        lines = fh.read().splitlines()
+    assert tuple(lines[1].split("\t")) == REF_ABSENCE_COLUMNS == (
+        "copy_id", "family", "name", "sequence_id", "copy_start", "copy_end",
+        "strand", "del_start", "del_end", "alt_reads", "ref_reads",
+        "allele_fraction", "af_low", "af_high", "genotype", "genotype_lr",
+        "n_cigar", "n_split",
+    )  # fmt: skip
+    assert lines[2].split("\t")[11:16] == [
+        "0.5000", "0.3315", "0.6685", "heterozygous", "4.5000"]  # fmt: skip
+
+
+def test_read_ref_absences_requires_annotation_metadata(tmp_path):
+    from RelocaTE3.longread import tables
+
+    path = tmp_path / "x.tsv.gz"
+    tables._write_table(path, tables.REF_ABSENCE_SCHEMA, REF_ABSENCE_COLUMNS,
+                        [], lambda r: r, ReadType.HIFI, "ref",
+                        {"annotation": "a.out"})  # fmt: skip
+    with pytest.raises(ValueError, match="annotation_sha256"):
+        read_ref_absences(path)

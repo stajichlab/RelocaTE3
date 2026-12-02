@@ -13,7 +13,9 @@ describe read evidence; L3 types (:class:`TeHit`, :class:`Call`, with
 evidence and the insertion calls made from it; the L4 type :class:`Site`
 (with :class:`Placement`) is a call placed at an exact breakpoint with its
 TSD; the L5 type :class:`Genotype` is a site with its alt/ref read counts,
-allele fraction and genotype class.
+allele fraction and genotype class. The L5b type :class:`RefAbsence` is an
+annotated reference TE copy (or an unannotated deletion) missing from reads,
+with its alt/ref read counts and class.
 """
 
 from __future__ import annotations
@@ -459,3 +461,110 @@ class Genotype:
         if not self.genotype_lr >= 0.0:  # also rejects NaN
             raise ValueError(f"genotype {sid}: negative genotype_lr "
                              f"{self.genotype_lr}")  # fmt: skip
+
+
+# Classes of a RefAbsence: genotype.classify's order (somatic_insertion
+# renamed somatic_loss), then unannotated_deletion for unmatched clusters.
+ABSENCE_GENOTYPES = (
+    "homozygous", "heterozygous", "somatic_loss", "other",
+    "unannotated_deletion",
+)  # fmt: skip
+UNANNOTATED = "unannotated_deletion"
+NO_COPY = "."
+
+
+@dataclass(frozen=True)
+class RefAbsence:
+    """A reference TE copy missing from the reads, or an unmatched deletion.
+
+    ``alt_reads`` are the deletion cluster's reads; ``ref_reads`` are reads
+    aligned continuously across the copy. ``allele_fraction`` = alt / (alt +
+    ref) with the 95% Wilson interval ``[af_low, af_high]``. ``genotype`` is
+    one of :data:`ABSENCE_GENOTYPES` and ``genotype_lr`` its natural-log
+    margin over the runner-up. A deletion cluster that matches no annotated
+    copy has ``genotype`` ``unannotated_deletion``, the copy fields
+    ``copy_id``, ``family``, ``name`` and ``strand`` set to ``.`` and
+    ``copy_start``/``copy_end`` set to 0, and ``genotype_lr`` 0.0.
+
+    Attributes:
+        copy_id: Annotated copy id, or ``.``.
+        family: Copy family, or ``.``.
+        name: Copy repeat name, or ``.``.
+        sequence_id: Reference sequence of the copy and the deletion.
+        copy_start: 0-based copy start, or 0.
+        copy_end: 0-based exclusive copy end, or 0.
+        strand: Copy strand (``+``, ``-``, ``.``), or ``.``.
+        del_start: Deletion cluster span start (lower median of starts).
+        del_end: Deletion cluster span end (lower median of ends).
+        alt_reads: Distinct reads supporting the deletion.
+        ref_reads: Distinct reads crossing the copy intact.
+        allele_fraction: alt / (alt + ref), 0.0 at depth 0.
+        af_low: Wilson interval low bound.
+        af_high: Wilson interval high bound.
+        genotype: Class, one of :data:`ABSENCE_GENOTYPES`.
+        genotype_lr: Likelihood margin of the class (>= 0).
+        n_cigar: Alt reads with CIGAR deletion evidence.
+        n_split: Alt reads with split-read deletion evidence.
+    """
+
+    copy_id: str
+    family: str
+    name: str
+    sequence_id: str
+    copy_start: int
+    copy_end: int
+    strand: str
+    del_start: int
+    del_end: int
+    alt_reads: int
+    ref_reads: int
+    allele_fraction: float
+    af_low: float
+    af_high: float
+    genotype: str
+    genotype_lr: float
+    n_cigar: int
+    n_split: int
+
+    def __post_init__(self) -> None:
+        """Reject inconsistent copy fields, intervals, counts and fractions.
+
+        Raises:
+            ValueError: On an unknown class; copy fields that are not all
+                ``.``/0 for ``unannotated_deletion`` or that are ``.`` /
+                empty for a matched copy; an empty deletion interval;
+                negative counts; unordered fractions; a negative margin.
+        """
+        what = f"absence {self.copy_id} at {self.sequence_id}:{self.del_start}"
+        if self.genotype not in ABSENCE_GENOTYPES:
+            raise ValueError(f"{what}: genotype {self.genotype!r} not in "
+                             f"{ABSENCE_GENOTYPES}")  # fmt: skip
+        if self.genotype == UNANNOTATED:
+            fields = (self.copy_id, self.family, self.name, self.strand,
+                      self.copy_start, self.copy_end)  # fmt: skip
+            if fields != (NO_COPY, NO_COPY, NO_COPY, NO_COPY, 0, 0):
+                raise ValueError(f"{what}: an unannotated deletion needs copy "
+                                 f"fields . and 0, got {fields}")  # fmt: skip
+        else:
+            if NO_COPY in (self.copy_id, self.family, self.name) or not all(
+                (self.copy_id, self.family, self.name)
+            ):
+                raise ValueError(f"{what}: a matched copy needs copy_id, family "
+                                 "and name (not '.' or empty)")  # fmt: skip
+            if not 0 <= self.copy_start < self.copy_end:
+                raise ValueError(f"{what}: bad copy interval "
+                                 f"[{self.copy_start}, {self.copy_end})")  # fmt: skip
+            if self.strand not in ("+", "-", "."):
+                raise ValueError(f"{what}: copy strand {self.strand!r} not in '+-.'")
+        if not 0 <= self.del_start < self.del_end:
+            raise ValueError(f"{what}: bad deletion interval "
+                             f"[{self.del_start}, {self.del_end})")  # fmt: skip
+        if min(self.alt_reads, self.ref_reads, self.n_cigar, self.n_split) < 0:
+            raise ValueError(f"{what}: negative read count")
+        if not (0.0 <= self.af_low <= self.allele_fraction <= self.af_high <= 1.0):
+            raise ValueError(
+                f"{what}: need 0 <= af_low <= allele_fraction <= af_high <= 1, "
+                f"got {self.af_low}, {self.allele_fraction}, {self.af_high}"
+            )
+        if not self.genotype_lr >= 0.0:  # also rejects NaN
+            raise ValueError(f"{what}: negative genotype_lr {self.genotype_lr}")
