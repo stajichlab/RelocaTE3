@@ -116,9 +116,22 @@ all_nonref_insert order and tier GFF
     order), else by sequence name, then ``start``, ``end``. The tier GFF
     line is the short-read :func:`insertions._row_to_gff` of each row
     (insertions.py:1955-1998), the same call ``write_insertion_tiers``
-    makes. ``lr-export`` passes ``write_insertion_tiers`` no reference TE
-    annotation, so its ``.all`` tier equals ``.raw`` (the reference-TE
-    boundary filter needs one; it comes with L5b).
+    makes. With ``lr-export --ref-te-annotation`` the copies are passed to
+    ``write_insertion_tiers`` as a BED, so its ``.all`` tier (and the
+    headline and ``high_conf`` built from it) drops one-sided rows within
+    3 bp of a copy boundary, RelocaTE2's rule (clean_false_positive.py:
+    82-91); without one, ``.all`` equals ``.raw``.
+
+Reference absences (``lr-export --ref-absence``)
+    :func:`ref_absence_lines`: the ``homozygous`` and ``heterozygous``
+    rows of an ``lr-absence`` table (annotated copies missing from the
+    sample), one per copy: ``copy_id family name chromosome start..end
+    strand class allele_fraction alt_reads ref_reads`` with the copy
+    1-based inclusive (``copy_start + 1 .. copy_end``) and the allele
+    fraction to 4 decimals (as the table stores it), sorted by sequence
+    (``sequence_order`` when given, else name), then copy start, end and
+    id. No short-read file has this content; RelocaTE2 reports reference
+    copies only through its separate reference-insertion step.
 
 Only PASS sites are exported (``call.passed``; lr-place adds
 ``DUPLICATE``, and with ``--ref-te-annotation`` ``REF_TE_BOUNDARY``, to the
@@ -133,7 +146,7 @@ from RelocaTE3.characterize import _format_family_support, _format_number
 from RelocaTE3.insertions import (
     _row_to_gff, _te_family_concordance, _te_family_metadata_columns,
 )  # fmt: skip
-from RelocaTE3.longread.model import NO_HIT, Genotype, Placement
+from RelocaTE3.longread.model import NO_HIT, Genotype, Placement, RefAbsence
 from RelocaTE3.models import Insertion
 
 UNKNOWN_TSD = "UNK"
@@ -145,6 +158,12 @@ CHARACTERIZED_HEADER = (
     "TE_family_candidate_support\tTE_family_ambiguous_reads\tTE_family_resolution"
 )
 CHARACTERIZED_GFF_HEADER = "##gff-version 3"
+REF_ABSENCE_HEADER = "\t".join((
+    "copy_id", "family", "name", "chromosome", "start..end", "strand", "class",
+    "allele_fraction", "alt_reads", "ref_reads",
+))  # fmt: skip
+#: Absence classes written by :func:`ref_absence_lines`.
+REF_ABSENCE_CLASSES = ("homozygous", "heterozygous")
 
 
 def short_read_span(
@@ -361,3 +380,39 @@ def characterized_gff_lines(characterized_lines: Iterable[str]) -> list[str]:
             f"TE_family_resolution={resolution}"
         )
     return out
+
+
+def ref_absence_lines(
+    rows: Iterable[RefAbsence], *, sequence_order: Sequence[str] | None = None
+) -> list[str]:
+    """Lines of the reference-absence report (see the module docstring).
+
+    Args:
+        rows: Absences from an ``lr-absence`` table, in any order.
+        sequence_order: Reference sequence names in FASTA order; by name
+            when omitted.
+
+    Returns:
+        One line per ``homozygous``/``heterozygous`` row, without newline
+        or header (:data:`REF_ABSENCE_HEADER`).
+
+    Raises:
+        ValueError: If a kept row's sequence is missing from
+            ``sequence_order``.
+    """
+    kept = [r for r in rows if r.genotype in REF_ABSENCE_CLASSES]
+    if sequence_order is None:
+        rank = {r.sequence_id: r.sequence_id for r in kept}
+    else:
+        rank = {name: i for i, name in enumerate(sequence_order)}
+        missing = sorted({r.sequence_id for r in kept} - rank.keys())
+        if missing:
+            raise ValueError(f"sequences not in sequence_order: {', '.join(missing)}")
+    kept.sort(key=lambda r: (rank[r.sequence_id], r.copy_start, r.copy_end,
+                             r.copy_id))  # fmt: skip
+    return [
+        f"{r.copy_id}\t{r.family}\t{r.name}\t{r.sequence_id}\t"
+        f"{r.copy_start + 1}..{r.copy_end}\t{r.strand}\t{r.genotype}\t"
+        f"{r.allele_fraction:.4f}\t{r.alt_reads}\t{r.ref_reads}"
+        for r in kept
+    ]

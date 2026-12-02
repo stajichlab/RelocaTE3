@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -19,9 +20,9 @@ from RelocaTE3.characterize import Characterizer
 from RelocaTE3.cli import main
 from RelocaTE3.longread import cli as lr_cli
 from RelocaTE3.longread.model import (
-    CallTier, FilterReason, Genotype, Placement, ReadType,
+    CallTier, FilterReason, Genotype, Placement, ReadType, RefAbsence,
 )  # fmt: skip
-from RelocaTE3.longread.tables import write_genotypes
+from RelocaTE3.longread.tables import write_genotypes, write_ref_absences
 from tests.longread_export_test import (
     HET, HET_CHAR, HET_NONREF, HOM, HOM_CHAR, HOM_NONREF, _char_fam, _fam, _gt,
 )  # fmt: skip
@@ -148,11 +149,13 @@ def _lines(path: Path) -> list[str]:
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["lr-export", "--help"]) == 0
     out = " ".join(capsys.readouterr().out.split())
-    for opt in ("--sample", "--outdir", "--genotypes", "--te-name", "--genome"):
+    for opt in ("--sample", "--outdir", "--genotypes", "--te-name", "--genome",
+                "--ref-te-annotation", "--ref-te-annotation-format",
+                "--family-map", "--include-non-te", "--ref-absence"):  # fmt: skip
         assert opt in out
     assert "default: repeat" in out
-    # No reference TE annotation is passed, so the .all tier is .raw.
-    assert ".all tier equals .raw" in out
+    # Without a reference TE annotation the .all tier is .raw.
+    assert "without it the .all tier equals .raw" in out
 
 
 def test_golden_files(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -300,12 +303,13 @@ def test_single_read_one_sided_site_leaves_high_conf(tmp_path: Path) -> None:
                                                 "Chr3:94368..94368"]  # fmt: skip
 
 
-def test_headline_gff_must_equal_raw(
+def test_headline_gff_must_equal_all(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # lr-export writes no GFF of its own: it checks that the tiers' headline
-    # <stem>.gff is the full (raw) set, and fails cleanly if not.
+    # <stem>.gff is the .all set (no PASS row has a low-confidence class),
+    # and fails cleanly if not.
     from RelocaTE3 import insertions
 
     real = insertions.write_insertion_tiers
@@ -385,6 +389,241 @@ def test_missing_genotypes_is_an_error(tmp_path: Path) -> None:
     assert main(["lr-export", "--sample", SAMPLE, "-o", str(out), "--genotypes",
                  str(tmp_path / "nope.tsv.gz")]) == 1  # fmt: skip
     assert [p.name for p in out.iterdir()] == ["timing.tsv"]
+
+
+# --- --ref-te-annotation: the .all tier's reference boundary rule -------------
+
+# A PASS one-sided site (two RIGHT clips: L = 2, R = 0) at 94368..94368; a
+# Bajie copy [90000, 94366) ends (1-based) at 94366, 2 bp from it. The
+# spanning HOM site (12815..12819) sits on the start (1-based 12818) of an
+# Retro1 copy [12817, 13000) but has reads on both sides.
+ONE = _gt(94368, "", "Bajie", "+", tier=CallTier.CLIP_ONLY,
+          placement=Placement.ONE_SIDED, n_reads=2, n_ins=0, n_clip_right=2,
+          alt=2, ref=9, genotype="heterozygous")  # fmt: skip
+ONE_NONREF = (
+    "Bajie\tUNK\tS1\tChr3\t94368..94368\t+\tT:2\tR:0\tL:2\t"
+    "ST:0\tSR:0\tSL:0\t" + _fam("Bajie=2", "1.000000", "unique")
+)
+ONE_GFF = _tier_gff("Chr3", 94368, 94368, "+", "Bajie", "UNK", 0, 2, "Bajie=2",
+                    "1.000000", "unique")  # fmt: skip
+COPIES_BED = ("Chr3\t12817\t13000\tRetro1\t0\t+\n"
+              "Chr3\t90000\t94366\tBajie\t0\t+\n")  # fmt: skip
+
+
+def _bed(tmp_path: Path, text: str = COPIES_BED) -> Path:
+    bed = tmp_path / "copies.bed"
+    bed.write_text(text)
+    return bed
+
+
+def _assert_boundary_tiers(out: Path) -> None:
+    # The table, raw and characTErized keep the one-sided site; .all, the
+    # headline and high_conf drop it; the spanning site stays everywhere.
+    assert _lines(out / f"{STEM}.txt") == [HOM_NONREF, ONE_NONREF]
+    assert _lines(out / f"{STEM}.raw.txt") == [HOM_NONREF, ONE_NONREF]
+    assert _lines(out / f"{STEM}.raw.gff") == [TIER_GFF[0], ONE_GFF]
+    for tier in (".all", "", ".high_conf"):
+        assert _lines(out / f"{STEM}{tier}.gff") == [TIER_GFF[0]]
+    for tier in ("all", "high_conf"):
+        assert _lines(out / f"{STEM}.{tier}.txt") == [HOM_NONREF]
+    assert len(_lines(out / f"{STEM}.characTErized.txt")) == 3
+    assert sorted(p.name for p in out.iterdir()) == sorted([*OUTPUTS, "timing.tsv"])
+
+
+def test_ref_te_annotation_drops_one_sided_boundary_call_from_all(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    rc, out = _export(tmp_path, [HOM, ONE], "--ref-te-annotation",
+                      str(_bed(tmp_path)))  # fmt: skip
+    assert rc == 0
+    _assert_boundary_tiers(out)
+    assert ".all tier: 1 of 2 rows dropped" in caplog.text
+
+
+def test_without_annotation_one_sided_boundary_call_stays_in_all(
+    tmp_path: Path,
+) -> None:
+    rc, out = _export(tmp_path, [HOM, ONE])
+    assert rc == 0
+    for tier in ("raw", "all", "high_conf"):
+        assert _lines(out / f"{STEM}.{tier}.txt") == [HOM_NONREF, ONE_NONREF]
+    assert _lines(out / f"{STEM}.gff") == [TIER_GFF[0], ONE_GFF]
+
+
+def test_ref_te_annotation_far_copy_keeps_call(tmp_path: Path) -> None:
+    # The Bajie copy ends at 94360, 8 bp away: kept.
+    bed = _bed(tmp_path, "Chr3\t90000\t94360\tBajie\t0\t+\n")
+    rc, out = _export(tmp_path, [HOM, ONE], "--ref-te-annotation", str(bed))
+    assert rc == 0
+    assert _lines(out / f"{STEM}.all.txt") == [HOM_NONREF, ONE_NONREF]
+
+
+def test_bed_hint_in_outdir_uses_a_temp_bed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The short-read loader reads any path matching repeatmasker|rm|.out as
+    # RepeatMasker (it would find no copy in a BED). Test names stay free of
+    # that hint: pytest puts them in tmp_path. An outdir under "farm"
+    # makes the staging BED match, so the BED goes to a fresh temp dir,
+    # which is removed afterwards.
+    base = tmp_path / "tmpbase"
+    base.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(base))
+    bed = _bed(tmp_path)
+    out = tmp_path / "farm" / "out"
+    rc, out = _export(tmp_path, [HOM, ONE], "--ref-te-annotation", str(bed),
+                      outdir=out)  # fmt: skip
+    assert rc == 0
+    _assert_boundary_tiers(out)
+    assert list(base.iterdir()) == []
+
+
+def test_bed_hint_in_outdir_and_temp_dir_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    base = tmp_path / "storm"
+    base.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(base))
+    out = tmp_path / "farm" / "out"
+    rc, out = _export(tmp_path, [HOM, ONE], "--ref-te-annotation",
+                      str(_bed(tmp_path)), outdir=out)  # fmt: skip
+    assert rc == 1
+    assert _timing(out)[0]["status"] == "ValueError"
+    assert "would read the BED as RepeatMasker" in caplog.text
+    assert [p.name for p in out.iterdir()] == ["timing.tsv"]
+    assert list(base.iterdir()) == []
+
+
+def test_ref_te_annotation_family_map_format_and_non_te(tmp_path: Path) -> None:
+    # A GFF3 named .txt (needs the format); the Satellite copy at the site
+    # counts only with --include-non-te. The family map is accepted.
+    gff = tmp_path / "copies.txt"
+    gff.write_text("Chr3\tRM\tr\t90001\t94366\t.\t+\t.\t"
+                   "ID=c1;Name=X;Class=Satellite\n")  # fmt: skip
+    fmap = tmp_path / "map.tsv"
+    fmap.write_text("X\tBajie\n")
+    args = ["--ref-te-annotation", str(gff), "--ref-te-annotation-format", "gff3",
+            "--family-map", str(fmap)]  # fmt: skip
+    rc, out = _export(tmp_path, [HOM, ONE], *args)
+    assert rc == 0
+    assert _lines(out / f"{STEM}.all.txt") == [HOM_NONREF, ONE_NONREF]
+    second = tmp_path / "second"
+    second.mkdir()
+    rc, out = _export(second, [HOM, ONE], *args, "--include-non-te")
+    assert rc == 0
+    assert _lines(out / f"{STEM}.all.txt") == [HOM_NONREF]
+
+
+@pytest.mark.parametrize("extra", [["--ref-te-annotation-format", "bed"],
+                                   ["--family-map", "m.tsv"],
+                                   ["--include-non-te"]])  # fmt: skip
+def test_ref_te_options_need_annotation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, extra: list[str]
+) -> None:
+    rc, out = _export(tmp_path, [HOM], *extra)
+    assert rc == 1
+    assert "need --ref-te-annotation" in caplog.text
+    assert [p.name for p in out.iterdir()] == ["timing.tsv"]
+
+
+def test_missing_ref_te_annotation_is_an_error(tmp_path: Path) -> None:
+    rc, out = _export(tmp_path, [HOM], "--ref-te-annotation",
+                      str(tmp_path / "nope.bed"))  # fmt: skip
+    assert rc == 1
+    assert _timing(out)[0]["status"] == "FileNotFoundError"
+    assert [p.name for p in out.iterdir()] == ["timing.tsv"]
+
+
+# --- --ref-absence -------------------------------------------------------------
+
+ABSENCE_FILE = f"{TARGET}.{TE}.ref_absence.txt"
+ABSENCE_HEADER = ("copy_id\tfamily\tname\tchromosome\tstart..end\tstrand\t"
+                  "class\tallele_fraction\talt_reads\tref_reads")  # fmt: skip
+
+
+def _absence(copy_id: str, chrom: str, start: int, end: int, genotype: str,
+             alt: int = 10, ref: int = 0, af: float = 1.0) -> RefAbsence:  # fmt: skip
+    if genotype == "unannotated_deletion":
+        return RefAbsence(".", ".", ".", chrom, 0, 0, ".", start, end, alt, alt,
+                          ref, af, 0.0, 1.0, genotype, 0.0, alt, 0)  # fmt: skip
+    return RefAbsence(copy_id, "Gypsy1", f"{copy_id}_LTR", chrom, start, end, "-",
+                      start + 1, end - 1, alt, alt, ref, af, 0.0, 1.0, genotype,
+                      2.5, alt, 0)  # fmt: skip
+
+
+ABSENCES = [
+    _absence("c3", "Chr3", 9000, 9500, "homozygous"),
+    _absence("c2", "Chr3", 5000, 7000, "heterozygous", alt=6, ref=6, af=0.5),
+    _absence("c1", "Chr1", 100, 400, "homozygous", alt=8),
+    _absence("c4", "Chr1", 50, 60, "somatic_loss", alt=1, ref=20, af=0.0476),
+    _absence("c5", "Chr3", 20, 80, "other", alt=1, ref=1, af=0.5),
+    _absence(".", "Chr3", 14000, 14500, "unannotated_deletion", alt=3),
+]
+# Copies 1-based inclusive (start + 1 .. end); AF to 4 decimals.
+ABSENCE_CHR1 = ["c1\tGypsy1\tc1_LTR\tChr1\t101..400\t-\thomozygous\t1.0000\t8\t0"]
+ABSENCE_CHR3 = [
+    "c2\tGypsy1\tc2_LTR\tChr3\t5001..7000\t-\theterozygous\t0.5000\t6\t6",
+    "c3\tGypsy1\tc3_LTR\tChr3\t9001..9500\t-\thomozygous\t1.0000\t10\t0",
+]
+
+
+def _absence_file(tmp_path: Path, reference_id: str = "ref") -> Path:
+    path = tmp_path / f"{SAMPLE}.ref_absence.tsv.gz"
+    write_ref_absences(path, ABSENCES, read_type=ReadType.HIFI,
+                       reference_id=reference_id, annotation="rm.out",
+                       annotation_sha256="0" * 64)  # fmt: skip
+    return path
+
+
+def test_ref_absence_golden_sorted_by_name(tmp_path: Path) -> None:
+    rc, out = _export(tmp_path, [HOM], "--ref-absence", str(_absence_file(tmp_path)))
+    assert rc == 0
+    assert _lines(out / ABSENCE_FILE) == [ABSENCE_HEADER, *ABSENCE_CHR1, *ABSENCE_CHR3]
+    assert sorted(p.name for p in out.iterdir()) == sorted(
+        [*OUTPUTS, ABSENCE_FILE, "timing.tsv"])  # fmt: skip
+    # The insertion files are unchanged.
+    assert _lines(out / f"{STEM}.txt") == [HOM_NONREF]
+
+
+def test_ref_absence_sorted_by_genome_order(tmp_path: Path) -> None:
+    fa = tmp_path / "g.fa"
+    fa.write_text(">Chr3\nACGT\n>Chr1\nACGT\n")
+    rc, out = _export(tmp_path, [HOM], "--ref-absence", str(_absence_file(tmp_path)),
+                      "--genome", str(fa))  # fmt: skip
+    assert rc == 0
+    assert _lines(out / ABSENCE_FILE) == [ABSENCE_HEADER, *ABSENCE_CHR3, *ABSENCE_CHR1]
+
+
+def test_ref_absence_sequence_missing_from_genome_is_refused(tmp_path: Path) -> None:
+    fa = tmp_path / "g.fa"
+    fa.write_text(">Chr3\nACGT\n")
+    rc, out = _export(tmp_path, [HOM], "--ref-absence", str(_absence_file(tmp_path)),
+                      "--genome", str(fa))  # fmt: skip
+    assert rc == 1
+    assert [p.name for p in out.iterdir()] == ["timing.tsv"]
+
+
+def test_ref_absence_reference_id_mismatch_is_refused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _absence_file(tmp_path, reference_id="other")
+    rc, out = _export(tmp_path, [HOM], "--ref-absence", str(path))
+    assert rc == 1
+    assert _timing(out)[0]["status"] == "ValueError"
+    assert "'other'" in caplog.text and "'ref'" in caplog.text
+    assert [p.name for p in out.iterdir()] == ["timing.tsv"]
+
+
+def test_ref_absence_refuses_existing_output(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / ABSENCE_FILE).write_text("old")
+    rc, _ = _export(tmp_path, [HOM], "--ref-absence", str(_absence_file(tmp_path)),
+                    outdir=out)  # fmt: skip
+    assert rc == 1
+    assert (out / ABSENCE_FILE).read_text() == "old"
+    assert sorted(p.name for p in out.iterdir()) == [ABSENCE_FILE, "timing.tsv"]
 
 
 # --- cohort ------------------------------------------------------------------

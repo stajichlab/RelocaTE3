@@ -40,10 +40,18 @@ Each stage reads the previous stage's file and writes one file into
   + ``.txt``, ``.gff``, the ``write_insertion_tiers`` tiers
   (``.raw``/``.all``/``.high_conf`` ``.txt``/``.gff``) and
   ``.characTErized.txt``/``.gff``, for PASS sites only (formats:
-  :mod:`RelocaTE3.longread.export`). No reference TE annotation is passed
-  to ``write_insertion_tiers``, so ``.all`` equals ``.raw`` (the boundary
-  filter comes with L5b); ``.gff`` is the tiers' headline set and must
-  equal ``.raw.gff``. ``--target`` defaults to ``ALL`` and
+  :mod:`RelocaTE3.longread.export`). With ``--ref-te-annotation`` the
+  copies are written as a BED (``ref_te_copies.bed`` in the staging
+  directory, or in a ``tempfile.mkdtemp`` directory when that path would
+  match the short-read RepeatMasker hint (``repeatmasker``, ``rm`` or
+  ``.out`` anywhere in the path, case-insensitive);
+  refused if both match; removed afterwards) and passed to
+  ``write_insertion_tiers``, so ``.all`` drops one-sided rows within 3 bp
+  of a copy boundary (RelocaTE2's rule); without it ``.all`` equals
+  ``.raw``. ``.gff`` is the tiers' headline set and must equal
+  ``.all.gff``. ``--ref-absence`` (an ``lr-absence`` table with the
+  genotypes' reference id) adds ``<target>.<te-name>.ref_absence.txt``,
+  its homozygous and heterozygous copies. ``--target`` defaults to ``ALL`` and
   ``--te-name`` to ``repeat``, the short-read defaults (find-insertions,
   run-all, Nextflow ``params.target``/``params.te_name``); ``--sample`` is
   the strain column, not part of the names, so one sample per
@@ -79,6 +87,7 @@ import gzip
 import logging
 import os
 import shutil
+import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -98,8 +107,8 @@ from RelocaTE3.longread.call import (
 from RelocaTE3.longread.cluster import ClusterParams, cluster_signatures
 from RelocaTE3.longread.consensus import ENGINES, resolve_engine
 from RelocaTE3.longread.export import (
-    CHARACTERIZED_GFF_HEADER, CHARACTERIZED_HEADER, characterized_gff_lines,
-    cohort_site_key, export_rows,
+    CHARACTERIZED_GFF_HEADER, CHARACTERIZED_HEADER, REF_ABSENCE_HEADER,
+    characterized_gff_lines, cohort_site_key, export_rows, ref_absence_lines,
 )  # fmt: skip
 from RelocaTE3.longread.genotype import (
     ERROR_RATE, MIN_DEPTH, MIN_MAPQ, REF_FLANK, SOMATIC_AF, check_params,
@@ -116,11 +125,12 @@ from RelocaTE3.longread.placements import iter_placements
 from RelocaTE3.longread.reference import LinearFastaReferenceSpace
 from RelocaTE3.longread.refte import (
     FORMATS, annotation_sha256, is_non_te, read_annotation, read_family_map,
+    write_bed,
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams, collect_signatures
 from RelocaTE3.longread.tables import (
-    read_calls, read_clusters, read_genotypes, read_signatures, read_sites,
-    read_te_hits,
+    read_calls, read_clusters, read_genotypes, read_ref_absences,
+    read_signatures, read_sites, read_te_hits,
     write_calls, write_clusters, write_genotypes, write_ref_absences,
     write_signatures, write_sites, write_te_hits,
 )  # fmt: skip
@@ -731,6 +741,58 @@ def _write_lines(path: Path, lines: list[str], header: str | None = None) -> Non
         fh.writelines(line + "\n" for line in lines)
 
 
+#: Name of the reference TE BED lr-export writes for write_insertion_tiers;
+#: it must not match the short-read RepeatMasker hint (see _tier_bed_path).
+TIER_BED = "ref_te_copies.bed"
+
+
+def _tier_bed_path(staging: Path) -> tuple[Path, Path | None]:
+    """Where to write the BED for ``write_insertion_tiers``.
+
+    The short-read loader (``reference_te.ReferenceTEAnnotator
+    .load_existing_te``) reads any path containing ``repeatmasker``, ``rm``
+    or ``.out`` (case-insensitive, anywhere in the path) as RepeatMasker, which finds no
+    copy in a BED. The BED goes into ``staging`` unless that path matches;
+    then into a fresh ``tempfile.mkdtemp(prefix="lrbed_")`` directory.
+
+    Returns:
+        The BED path and the temporary directory to remove (None when the
+        BED is in ``staging``).
+
+    Raises:
+        ValueError: If the temporary path matches too (the temporary
+            directory is removed first).
+    """
+    from RelocaTE3.reference_te import _RM_HINT
+
+    bed = staging / TIER_BED
+    if not _RM_HINT.search(str(bed)):
+        return bed, None
+    tmp = Path(tempfile.mkdtemp(prefix="lrbed_"))
+    bed = tmp / TIER_BED
+    if _RM_HINT.search(str(bed)):
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise ValueError(
+            f"the reference TE BED path {staging / TIER_BED} and the "
+            f"temporary path {bed} both match {_RM_HINT.pattern!r}, so the "
+            "short-read tier code would read the BED as RepeatMasker; use an "
+            "--outdir (or TMPDIR) whose path has no 'rm' or '.out'")  # fmt: skip
+    log.info("reference TE BED in %s (the output path matches %r)", tmp,
+             _RM_HINT.pattern)  # fmt: skip
+    return bed, tmp
+
+
+def _ref_absence_report(path: Path, genotype_ref: str, gpath: Path,
+                        order: list[str] | None) -> list[str]:  # fmt: skip
+    """Report lines of an lr-absence table whose reference matches."""
+    meta, rows = read_ref_absences(path)
+    if meta["reference_id"] != genotype_ref:
+        raise ValueError(
+            f"reference_id differs between inputs: {path} has "
+            f"{meta['reference_id']!r}, {gpath} has {genotype_ref!r}")  # fmt: skip
+    return ref_absence_lines(rows, sequence_order=order)
+
+
 def cmd_lr_export(args: argparse.Namespace) -> int:
     """Write the short-read per-sample files for the PASS genotyped sites."""
     # Function-local: insertions imports the short-read stack, needed only here.
@@ -742,9 +804,22 @@ def cmd_lr_export(args: argparse.Namespace) -> int:
     # sample is the strain column only.
     stem = f"{args.target}.{args.te_name}.all_nonref_insert"
     finals = [outdir / f"{stem}{suffix}" for suffix in EXPORT_SUFFIXES]
+    absence_out = None
+    if args.ref_absence is not None:
+        # Before characTErized.txt, which goes last.
+        absence_out = outdir / f"{args.target}.{args.te_name}.ref_absence.txt"
+        finals.insert(-1, absence_out)
     staging = outdir / f".{args.target}.{args.te_name}.lr-export.partial"
     with stage_timer(outdir, "lr-export", args.sample) as counts:
+        _check_ref_te_options(args)
         gpath = _require_file(Path(args.genotypes), "genotypes file")
+        annotation = absence_in = None
+        if args.ref_te_annotation is not None:
+            annotation = _require_file(Path(args.ref_te_annotation),
+                                       "reference TE annotation")  # fmt: skip
+        if args.ref_absence is not None:
+            absence_in = _require_file(Path(args.ref_absence),
+                                       "reference absence file")  # fmt: skip
         order = None
         if args.genome is not None:
             order = _sequence_order(_require_file(Path(args.genome), "genome"))
@@ -755,26 +830,50 @@ def cmd_lr_export(args: argparse.Namespace) -> int:
             raise FileExistsError(
                 f"{exc}; lr-export file names do not include the sample; use "
                 "one --outdir per sample") from exc  # fmt: skip
-        _, genotype_iter = read_genotypes(gpath)
+        copies = None
+        if annotation is not None:
+            copies, _ = _read_ref_te(annotation, args)
+        gmeta, genotype_iter = read_genotypes(gpath)
         genotypes = list(_counted(genotype_iter, counts))
+        absence_lines = None
+        if absence_in is not None:
+            absence_lines = _ref_absence_report(absence_in, gmeta["reference_id"],
+                                                gpath, order)  # fmt: skip
         _check_site_keys(genotypes, args.te_name)
         nonref, characterized = export_rows(genotypes, args.sample, args.te_name,
                                             sequence_order=order)  # fmt: skip
         renamed: list[Path] = []
+        bed_tmp: Path | None = None
         staging.mkdir()
         try:
             table = staging / f"{stem}.txt"
             _write_lines(table, nonref)
+            bed = None
+            if copies is not None:
+                bed, bed_tmp = _tier_bed_path(staging)
+                write_bed(copies, bed)
             # The tiers write every GFF, <stem>.gff as the headline set. No
             # PASS row has a low-confidence class in its TSD column, so the
-            # headline must be the full (raw) set.
-            tiers = write_insertion_tiers(table, args.sample)
-            if tiers["final"].read_bytes() != tiers["raw"].read_bytes():
+            # headline must be the .all set (.raw without an annotation).
+            tiers = write_insertion_tiers(table, args.sample, reference_ins=bed)
+            if bed is not None:
+                bed.unlink()
+                n_raw = len(_read_lines(staging / f"{stem}.raw.txt"))
+                n_all = len(_read_lines(staging / f"{stem}.all.txt"))
+                log.info(".all tier: %d of %d rows dropped by the reference TE "
+                         "boundary rule (one-sided, within 3 bp of a copy "
+                         "boundary; %d copies)", n_raw - n_all, n_raw,
+                         len(copies))  # fmt: skip
+            if tiers["final"].read_bytes() != tiers["all"].read_bytes():
                 raise RuntimeError(f"headline GFF {stem}.gff differs from "
-                                   f"{stem}.raw.gff")  # fmt: skip
+                                   f"{stem}.all.gff")  # fmt: skip
             _write_lines(staging / f"{stem}.characTErized.gff",
                          characterized_gff_lines(characterized),
                          CHARACTERIZED_GFF_HEADER)  # fmt: skip
+            if absence_out is not None:
+                assert absence_lines is not None
+                _write_lines(staging / absence_out.name, absence_lines,
+                             REF_ABSENCE_HEADER)  # fmt: skip
             _write_lines(staging / f"{stem}.characTErized.txt", characterized,
                          CHARACTERIZED_HEADER)  # fmt: skip
             unexpected = {p.name for p in staging.iterdir()} - {p.name for p in finals}
@@ -789,13 +888,23 @@ def cmd_lr_export(args: argparse.Namespace) -> int:
             raise
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+            if bed_tmp is not None:
+                shutil.rmtree(bed_tmp, ignore_errors=True)
         counts.records_out = len(characterized)
     by_class = Counter(g.genotype for g in genotypes if g.site.call.passed)
     log.info("exported by genotype: %s",
              ", ".join(f"{c} {by_class[c]}" for c in GENOTYPES if by_class.get(c)))  # fmt: skip
+    if absence_out is not None:
+        assert absence_lines is not None
+        log.info("lr-export wrote %s (%d homozygous/heterozygous reference "
+                 "absences)", absence_out, len(absence_lines))  # fmt: skip
     log.info("lr-export wrote %s.* in %s (%d PASS sites of %d genotypes)",
              stem, outdir, counts.records_out, counts.records_in)  # fmt: skip
     return 0
+
+
+def _read_lines(path: Path) -> list[str]:
+    return [line for line in path.read_text().splitlines() if line.strip()]
 
 
 # --- lr-absence -------------------------------------------------------------
@@ -1169,7 +1278,29 @@ def _menu_lr_export(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--genome", default=None,
                         help="Reference FASTA or .fai, used only to order the "
                         "all_nonref_insert rows by sequence as the short-read "
-                        "table is; without it, by sequence name")  # fmt: skip
+                        "table is (and the ref_absence rows); without it, by "
+                        "sequence name")  # fmt: skip
+    parser.add_argument("--ref-te-annotation", default=None, metavar="PATH",
+                        help="Reference TE annotation (RepeatMasker .out, "
+                        "RepeatMasker GFF3 or BED, plain or gzipped): the "
+                        ".all tier (and the headline .gff and .high_conf) "
+                        "drops one-sided calls within 3 bp of a copy start or "
+                        "end, RelocaTE2's boundary rule; without it the .all "
+                        "tier equals .raw")  # fmt: skip
+    parser.add_argument("--ref-te-annotation-format", choices=FORMATS,
+                        default=None,
+                        help="Annotation format (default: from the extension "
+                        ".out, .gff/.gff3, .bed, optionally + .gz)")  # fmt: skip
+    parser.add_argument("--family-map", default=None, metavar="TSV",
+                        help="Two-column TSV of repeat name -> family for the "
+                        "annotation; names it lacks use the first word of "
+                        "the name")  # fmt: skip
+    _add_include_non_te(parser)
+    parser.add_argument("--ref-absence", default=None, metavar="TSV.GZ",
+                        help="<sample>.ref_absence.tsv.gz from lr-absence (same "
+                        "reference id as --genotypes): writes "
+                        "<target>.<te-name>.ref_absence.txt with its "
+                        "homozygous and heterozygous copies")  # fmt: skip
     parser.set_defaults(func=cmd_lr_export)
     return parser
 
@@ -1291,12 +1422,15 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
          "Write the PASS genotyped sites in the short-read per-sample formats "
          "into <outdir>/<target>.<te-name>.all_nonref_insert.txt and .gff "
          "(the short-read names; the sample is the strain column), "
-         "the insertion tiers (.raw, .all, .high_conf; no reference TE "
-         "annotation is passed, so the .all tier equals .raw: the "
-         "reference-TE boundary filter comes with L5b), and "
-         ".characTErized.txt/.gff, which relocaTE3 cohort reads. Refuses "
-         "existing outputs and two sites on one cohort site key. Appends a "
-         "row to <outdir>/timing.tsv."),
+         "the insertion tiers (.raw, .all, .high_conf; with "
+         "--ref-te-annotation the .all tier drops one-sided calls within 3 "
+         "bp of an annotated copy boundary, RelocaTE2's rule; without it the "
+         ".all tier equals .raw), and .characTErized.txt/.gff, which "
+         "relocaTE3 cohort reads. With --ref-absence, also "
+         "<target>.<te-name>.ref_absence.txt (homozygous and heterozygous "
+         "reference absences from lr-absence). Refuses existing outputs and "
+         "two sites on one cohort site key. Appends a row to "
+         "<outdir>/timing.tsv."),
         (_menu_lr_absence, "lr-absence",
          "Long reads, reference-TE absence: annotated copies missing from the "
          "sample (separate from the 8 insertion stages)",
