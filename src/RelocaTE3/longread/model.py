@@ -487,7 +487,12 @@ class RefAbsence:
     least the copy plus the flank on each side, see
     :func:`RelocaTE3.longread.absence.genotype_absences`); ``ref_reads``
     are reads aligned continuously across the copy and its flanks.
-    ``allele_fraction`` = alt / (alt + ref) with the 95% Wilson interval ``[af_low, af_high]``. ``genotype`` is
+    ``allele_fraction`` = alt / (alt + ref) with the 95% Wilson interval
+    ``[af_low, af_high]``. Known limit: eligibility uses read length only,
+    while a ref read must also sit in the few positions that span the copy,
+    so for a copy near read length a heterozygous AF runs high (modelled at
+    30x: expected het AF about 0.62 at 6 kb, 0.68-0.77 at 10-10.4 kb; het
+    called homozygous about 2% at 6 kb, 12-28% at 10.4 kb). ``genotype`` is
     one of :data:`ABSENCE_GENOTYPES` and ``genotype_lr`` its natural-log
     margin over the runner-up. A deletion cluster that matches no annotated
     copy has ``genotype`` ``unannotated_deletion``, the copy fields

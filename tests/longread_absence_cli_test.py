@@ -211,6 +211,51 @@ def test_lr_absence_include_non_te(tmp_path: Path) -> None:
         ("c1", "homozygous"), ("c2", "homozygous")]  # fmt: skip
 
 
+def test_lr_absence_nested_non_te_copy_gives_te_row_only(tmp_path: Path) -> None:
+    # One deletion [5000, 7000) matches the Gypsy1 copy c1 [5000, 7000)
+    # (overlap 1.0) and a nested Satellite copy c2 [5100, 6900) (overlap
+    # 1800 / 2000 = 0.9 >= 0.8): both match; the non-TE match is dropped by
+    # default, so only the TE row is written.
+    bam = _write_bam(tmp_path / "s.lr.bam", [(5000, 7000)])
+    _sidecar(bam)
+    gff = tmp_path / "copies.gff3"
+    gff.write_text(
+        "##gff-version 3\n"
+        "Chr3\tRM\tr\t5001\t7000\t.\t+\t.\tID=c1;Name=Gypsy1;Class=LTR/Gypsy\n"
+        "Chr3\tRM\tr\t5101\t6900\t.\t+\t.\tID=c2;Name=CentO;Class=Satellite\n"
+    )
+    assert main(_args(tmp_path, bam, gff)) == 0
+    _, rows = _rows(tmp_path)
+    assert [(r.copy_id, r.genotype) for r in rows] == [("c1", "homozygous")]
+    # With --include-non-te both copies are reported from the one deletion.
+    out2 = tmp_path / "two"
+    out2.mkdir()
+    assert main(_args(out2, bam, gff, "--include-non-te")) == 0
+    _, rows = _rows(out2)
+    assert [r.copy_id for r in rows] == ["c1", "c2"]
+
+
+@pytest.mark.parametrize("index", [".bam.bai", ".bai"])
+def test_lr_absence_needs_bam_index(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, index: str
+) -> None:
+    bam, bed = _inputs(tmp_path)
+    _sidecar(bam)
+    made = Path(str(bam) + ".bai")
+    if index == ".bai":
+        made.rename(bam.with_suffix(".bai"))
+        assert main(_args(tmp_path, bam, bed)) == 0  # x.bai is found too
+        bam.with_suffix(".bai").unlink()
+    else:
+        made.unlink()
+    assert main(_args(tmp_path / "n", bam, bed)) == 1
+    assert "has no index (.bai, .csi or .crai)" in caplog.text
+    assert "samtools index" in caplog.text
+    (row,) = _timing(tmp_path / "n" / "o")
+    assert row["status"] == "ValueError"
+    assert not (tmp_path / "n" / "o" / "S.ref_absence.tsv.gz").exists()
+
+
 def test_lr_absence_refuses_existing_output(tmp_path: Path) -> None:
     bam, bed = _inputs(tmp_path)
     _sidecar(bam)

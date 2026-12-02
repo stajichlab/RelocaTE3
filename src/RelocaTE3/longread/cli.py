@@ -49,10 +49,11 @@ Each stage reads the previous stage's file and writes one file into
   ``.out`` anywhere in the path, case-insensitive);
   refused if both match; removed afterwards) and passed to
   ``write_insertion_tiers``, so ``.all`` drops one-sided rows within 3 bp
-  of a copy boundary (RelocaTE2's rule); without it ``.all`` equals
-  ``.raw``. ``.gff`` is the tiers' headline set and must equal
+  of a copy boundary (RelocaTE2's rule, over every annotated row as
+  RelocaTE2 reads the whole RepeatMasker ``.out``; ``--te-only`` skips the
+  non-TE classes); without it ``.all`` equals ``.raw``. ``.gff`` is the tiers' headline set and must equal
   ``.all.gff``. ``--ref-absence`` (an ``lr-absence`` table with the
-  genotypes' reference id) adds ``<target>.<te-name>.ref_absence.txt``,
+  genotypes' reference id; the read type is not checked) adds ``<target>.<te-name>.ref_absence.txt``,
   its homozygous and heterozygous copies. ``--target`` defaults to ``ALL`` and
   ``--te-name`` to ``repeat``, the short-read defaults (find-insertions,
   run-all, Nextflow ``params.target``/``params.te_name``); ``--sample`` is
@@ -74,6 +75,9 @@ Separate from the eight insertion stages:
   if given, must agree), else from ``--read-type``/``--reference-id``.
   Deletions over copies of non-TE RepeatMasker classes (Simple_repeat,
   Satellite, RNA classes, ...) are dropped unless ``--include-non-te``.
+  The BAM/CRAM must have an index (``.bai``/``.csi``/``.crai``, found by
+  :func:`~RelocaTE3.longread.align.find_index`), checked before the
+  evidence pass.
 
 The table outputs keep their input's read type and reference id.
 
@@ -538,14 +542,15 @@ def _check_ref_te_options(args: argparse.Namespace) -> None:
     given = [opt for opt, value in (
         ("--ref-te-annotation-format", args.ref_te_annotation_format),
         ("--family-map", args.family_map),
-        ("--include-non-te", args.include_non_te or None),
+        ("--include-non-te", getattr(args, "include_non_te", False) or None),
+        ("--te-only", getattr(args, "te_only", False) or None),
     ) if value is not None]  # fmt: skip
     if given:
         raise ValueError(f"{', '.join(given)} need --ref-te-annotation")
 
 
-def _read_ref_te(annotation: Path, args: argparse.Namespace,
-                 ) -> tuple[list, dict[str, str]]:  # fmt: skip
+def _read_ref_te(annotation: Path, args: argparse.Namespace, *,
+                 include_non_te: bool) -> tuple[list, dict[str, str]]:  # fmt: skip
     """Read the reference TE copies; return them and the sites metadata."""
     family_map = None
     if args.family_map is not None:
@@ -554,12 +559,12 @@ def _read_ref_te(annotation: Path, args: argparse.Namespace,
     ann_stats: dict[str, int] = {}
     copies = read_annotation(annotation, fmt=args.ref_te_annotation_format,
                              family_map=family_map,
-                             include_non_te=args.include_non_te,
+                             include_non_te=include_non_te,
                              stats=ann_stats)  # fmt: skip
     sha = annotation_sha256(annotation)
     log.info("%d annotated copies in %s (sha256 %s)", len(copies), annotation,
              sha)  # fmt: skip
-    _log_non_te(ann_stats["non_te_skipped"], args.include_non_te)
+    _log_non_te(ann_stats["non_te_skipped"], include_non_te)
     return copies, {"ref_te_annotation": annotation.name,
                     "ref_te_annotation_sha256": sha}  # fmt: skip
 
@@ -586,7 +591,8 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
                          Path(f"{fasta}.partial"))  # fmt: skip
         copies, ref_meta = None, {}
         if annotation is not None:
-            copies, ref_meta = _read_ref_te(annotation, args)
+            copies, ref_meta = _read_ref_te(
+                annotation, args, include_non_te=args.include_non_te)  # fmt: skip
         call_meta, calls = read_calls(call_path)
         clu_meta, clusters = read_clusters(clu_path)
         sig_meta, signatures = read_signatures(sig_path)
@@ -834,7 +840,11 @@ def cmd_lr_export(args: argparse.Namespace) -> int:
                 "one --outdir per sample") from exc  # fmt: skip
         copies = None
         if annotation is not None:
-            copies, _ = _read_ref_te(annotation, args)
+            # RelocaTE2 parity: its existingTE comes from the whole
+            # RepeatMasker .out, so every annotated row counts unless
+            # --te-only.
+            copies, _ = _read_ref_te(annotation, args,
+                                     include_non_te=not args.te_only)  # fmt: skip
         gmeta, genotype_iter = read_genotypes(gpath)
         genotypes = list(_counted(genotype_iter, counts))
         absence_lines = None
@@ -989,6 +999,10 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
     with stage_timer(outdir, "lr-absence", args.sample) as counts:
         families = _absence_params(args)
         bam = _require_file(Path(args.bam), "alignment file")
+        if find_index(bam) is None:
+            raise ValueError(
+                f"{bam} has no index (.bai, .csi or .crai); run samtools "
+                "index on it first")  # fmt: skip
         _require_genome_for_cram(bam, args.genome)
         if args.genome is not None:
             _require_file(Path(args.genome), "genome FASTA")
@@ -1288,8 +1302,9 @@ def _menu_lr_export(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                         "RepeatMasker GFF3 or BED, plain or gzipped): the "
                         ".all tier (and the headline .gff and .high_conf) "
                         "drops one-sided calls within 3 bp of a copy start or "
-                        "end, RelocaTE2's boundary rule; without it the .all "
-                        "tier equals .raw")  # fmt: skip
+                        "end, RelocaTE2's boundary rule over all annotated "
+                        "rows (non-TE classes included unless --te-only); "
+                        "without it the .all tier equals .raw")  # fmt: skip
     parser.add_argument("--ref-te-annotation-format", choices=FORMATS,
                         default=None,
                         help="Annotation format (default: from the extension "
@@ -1298,11 +1313,17 @@ def _menu_lr_export(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                         help="Two-column TSV of repeat name -> family for the "
                         "annotation; names it lacks use the first word of "
                         "the name")  # fmt: skip
-    _add_include_non_te(parser)
+    parser.add_argument("--te-only", action="store_true",
+                        help="Skip annotated copies of non-TE RepeatMasker "
+                        "classes (Simple_repeat, Low_complexity, Satellite, "
+                        "rRNA, tRNA, snRNA, scRNA, srpRNA) for the boundary "
+                        "rule; by default every row counts, as RelocaTE2 "
+                        "reads the whole RepeatMasker .out")  # fmt: skip
     parser.add_argument("--ref-absence", default=None, metavar="TSV.GZ",
                         help="<sample>.ref_absence.tsv.gz from lr-absence (same "
-                        "reference id as --genotypes): writes "
-                        "<target>.<te-name>.ref_absence.txt with its "
+                        "reference id as --genotypes; only the reference id is "
+                        "checked against the genotypes, not the read type): "
+                        "writes <target>.<te-name>.ref_absence.txt with its "
                         "homozygous and heterozygous copies")  # fmt: skip
     parser.set_defaults(func=cmd_lr_export)
     return parser

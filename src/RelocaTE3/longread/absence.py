@@ -762,7 +762,14 @@ def genotype_absences(
     alt read only has to cross the junction, so for a long copy short reads
     would bias the AF towards the deletion: only alt reads at least as long
     as that window (read length incl. clips) are counted (``alt_reads``);
-    ``alt_reads_raw`` is all the cluster's distinct reads. AF =
+    ``alt_reads_raw`` is all the cluster's distinct reads. Known limit:
+    eligibility uses read length only, but an eligible alt read can sit
+    anywhere across the junction while a ref read of length ``L`` has only
+    ``L - window + 1`` start positions, so for a copy near read length a
+    heterozygous AF still runs high (modelled at 30x: expected het AF about
+    0.62 at 6 kb, 0.68-0.77 at 10-10.4 kb; het called homozygous about 2%
+    at 6 kb, 12-28% at 10.4 kb). Follow-up: a per-copy expected het AF
+    from the read lengths. AF =
     alt / (alt + ref) (0.0 at depth 0) with :func:`wilson_interval`; the
     class is :func:`classify` of ``(alt, alt + ref)`` with
     ``somatic_insertion`` reported as ``somatic_loss``. An unmatched

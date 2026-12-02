@@ -151,8 +151,12 @@ def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     out = " ".join(capsys.readouterr().out.split())
     for opt in ("--sample", "--outdir", "--genotypes", "--te-name", "--genome",
                 "--ref-te-annotation", "--ref-te-annotation-format",
-                "--family-map", "--include-non-te", "--ref-absence"):  # fmt: skip
+                "--family-map", "--te-only", "--ref-absence"):  # fmt: skip
         assert opt in out
+    # lr-export keeps every annotated row unless --te-only (RelocaTE2 parity).
+    assert "--include-non-te" not in out
+    assert "RelocaTE2's boundary rule over all annotated rows" in out
+    assert "only the reference id is checked" in out
     assert "default: repeat" in out
     # Without a reference TE annotation the .all tier is .raw.
     assert "without it the .all tier equals .raw" in out
@@ -495,29 +499,63 @@ def test_bed_hint_in_outdir_and_temp_dir_is_refused(
     assert list(base.iterdir()) == []
 
 
-def test_ref_te_annotation_family_map_format_and_non_te(tmp_path: Path) -> None:
-    # A GFF3 named .txt (needs the format); the Satellite copy at the site
-    # counts only with --include-non-te. The family map is accepted.
+def _satellite_gff(tmp_path: Path) -> Path:
+    # A GFF3 named .txt (needs the format): one Satellite copy whose end
+    # (1-based 94366) is 2 bp from the one-sided site.
     gff = tmp_path / "copies.txt"
     gff.write_text("Chr3\tRM\tr\t90001\t94366\t.\t+\t.\t"
                    "ID=c1;Name=X;Class=Satellite\n")  # fmt: skip
+    return gff
+
+
+def test_ref_te_annotation_family_map_format_and_non_te(tmp_path: Path) -> None:
+    # RelocaTE2's existingTE comes from the whole RepeatMasker .out, so by
+    # default every annotated row counts: the Satellite copy drops the
+    # one-sided site from .all; with --te-only it is skipped and the site
+    # stays. The family map is accepted.
     fmap = tmp_path / "map.tsv"
     fmap.write_text("X\tBajie\n")
-    args = ["--ref-te-annotation", str(gff), "--ref-te-annotation-format", "gff3",
-            "--family-map", str(fmap)]  # fmt: skip
+    args = ["--ref-te-annotation", str(_satellite_gff(tmp_path)),
+            "--ref-te-annotation-format", "gff3", "--family-map", str(fmap)]  # fmt: skip
     rc, out = _export(tmp_path, [HOM, ONE], *args)
     assert rc == 0
-    assert _lines(out / f"{STEM}.all.txt") == [HOM_NONREF, ONE_NONREF]
+    assert _lines(out / f"{STEM}.all.txt") == [HOM_NONREF]
     second = tmp_path / "second"
     second.mkdir()
-    rc, out = _export(second, [HOM, ONE], *args, "--include-non-te")
+    rc, out = _export(second, [HOM, ONE], *args, "--te-only")
     assert rc == 0
-    assert _lines(out / f"{STEM}.all.txt") == [HOM_NONREF]
+    assert _lines(out / f"{STEM}.all.txt") == [HOM_NONREF, ONE_NONREF]
+
+
+def test_include_non_te_is_not_an_lr_export_option(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc, _ = _export(tmp_path, [HOM], "--ref-te-annotation", str(_bed(tmp_path)),
+                    "--include-non-te")  # fmt: skip
+    assert rc == 1
+    assert "unrecognized arguments: --include-non-te" in capsys.readouterr().err
+
+
+def test_all_copies_filtered_all_equals_raw(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # --te-only skips the only copy: the BED is empty and .all equals .raw.
+    caplog.set_level("INFO")
+    rc, out = _export(tmp_path, [HOM, ONE], "--ref-te-annotation",
+                      str(_satellite_gff(tmp_path)), "--ref-te-annotation-format",
+                      "gff3", "--te-only")  # fmt: skip
+    assert rc == 0
+    for kind in ("txt", "gff"):
+        assert (out / f"{STEM}.all.{kind}").read_bytes() == (
+            out / f"{STEM}.raw.{kind}").read_bytes()  # fmt: skip
+    assert _lines(out / f"{STEM}.all.txt") == [HOM_NONREF, ONE_NONREF]
+    assert ".all tier: 0 of 2 rows dropped" in caplog.text
+    assert sorted(p.name for p in out.iterdir()) == sorted([*OUTPUTS, "timing.tsv"])
 
 
 @pytest.mark.parametrize("extra", [["--ref-te-annotation-format", "bed"],
                                    ["--family-map", "m.tsv"],
-                                   ["--include-non-te"]])  # fmt: skip
+                                   ["--te-only"]])  # fmt: skip
 def test_ref_te_options_need_annotation(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, extra: list[str]
 ) -> None:

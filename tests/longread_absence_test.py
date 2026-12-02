@@ -603,6 +603,64 @@ def test_genotype_absences_counts_only_eligible_alt_reads(tmp_path):
     assert (g.alt_reads, g.alt_reads_raw) == (1, 2)
 
 
+def test_genotype_absences_long_copy_af_bias_documented(tmp_path):
+    # Known limit (design doc, RefAbsence): eligibility uses read length
+    # only, so for a copy near read length a heterozygous AF runs high. A
+    # het sample, one read per 100 bp per haplotype for each of 4, 7 and
+    # 10 kb, on a 60 kb sequence; flank 100.
+    #
+    # Alt haplotype (copy deleted): a read is deletion evidence when it
+    # crosses the junction with >= 500 bp each side: (L - 1000) / 100 + 1
+    # reads per length -> 31, 61, 91 (183 raw). Ref haplotype: a ref read
+    # must cover the copy +- 100: (L - window) / 100 + 1 reads per length.
+    #
+    # 6 kb copy [20000, 26000), window 6200: ref 0 + 9 + 39 = 48; eligible
+    # alt (>= 6200 bp) 61 + 91 = 152; AF 152 / 200 = 0.76 (expected 0.5).
+    # 1 kb copy [40000, 41000), window 1200: ref 29 + 59 + 89 = 177; all
+    # 183 alt eligible; AF 183 / 360 ~ 0.508. The bias is the long copy's.
+    header = pysam.AlignmentHeader.from_dict(
+        {"HD": {"VN": "1.6", "SO": "coordinate"},
+         "SQ": [{"SN": "Chr3", "LN": 60000}]})  # fmt: skip
+    lengths = (4000, 7000, 10000)
+    reads = []
+    for length in lengths:
+        for start in range(10000, 41001, 100):
+            a = pysam.AlignedSegment(header)
+            a.query_name = f"ref{length}_{start}"
+            a.reference_id = 0
+            a.reference_start = start
+            a.mapping_quality = 60
+            a.cigartuples = [(M, length)]
+            a.query_sequence = "A" * length
+            reads.append(a)
+    path = tmp_path / "bias.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=header) as fh:
+        for a in sorted(reads, key=lambda a: a.reference_start):
+            fh.write(a)
+    pysam.index(str(path))
+
+    def alt_cluster(start, end, tag):
+        names, lens = [], []
+        for length in lengths:
+            for k in range((length - 1000) // 100 + 1):
+                names.append(f"{tag}{length}_{k}")
+                lens.append(length)
+        return _cl(start, end, reads=tuple(names), lengths=tuple(lens))
+
+    long_copy, short_copy = _copy("long", 20000, 26000), _copy("short", 40000, 41000)
+    got = genotype_absences(
+        [(alt_cluster(20000, 26000, "a"), long_copy),
+         (alt_cluster(40000, 41000, "b"), short_copy)], path)  # fmt: skip
+    long_row, short_row = got
+    assert (long_row.alt_reads, long_row.alt_reads_raw, long_row.ref_reads) == (
+        152, 183, 48)  # fmt: skip
+    assert long_row.allele_fraction == pytest.approx(0.76)
+    assert (short_row.alt_reads, short_row.alt_reads_raw, short_row.ref_reads) == (
+        183, 183, 177)  # fmt: skip
+    assert short_row.allele_fraction == pytest.approx(183 / 360)
+    assert short_row.genotype == "heterozygous"
+
+
 def test_genotype_absences_cram_needs_reference(tmp_path):
     with pytest.raises(ValueError, match="reference_fasta"):
         genotype_absences([(_cl(1000, 2000), None)], tmp_path / "x.cram")
