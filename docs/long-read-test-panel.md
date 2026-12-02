@@ -165,3 +165,76 @@ pixi run python -m pytest tests/longread_genotype_panel_test.py -o addopts="" -q
 `tests/data/longread_genotype` is gitignored. Or set
 `RELOCATE3_LR_GENOTYPE_PANEL=/path/to/chr3_lr_genotype`. Without either, the
 panel tests skip and print where they looked.
+
+## Absence panel (`chr3_lr_absence`)
+
+Recorded: 2026-12-02.
+
+### What it is
+
+The Chr3 2 Mb fixture (reference sha256 in `genomes/inputs.tsv` equals
+`tests/data/sim_genome/MSU7.Chr3_2M.fa`) with 40 annotated RepeatMasker
+copies deleted from a diploid sample, for `lr-absence` (milestone L5b). No
+insertions. Truth: `truth_absence.tsv` (`copy_id family name chrom start
+end length class`; 1-based inclusive; exactly this interval is removed).
+
+| Length bin (bp) | Homozygous | Heterozygous |
+|---|---|---|
+| < 500 | 4 | 4 |
+| 500–999 | 4 | 4 |
+| 1000–2999 | 4 | 4 |
+| 3000–5999 | 5 | 4 |
+| >= 6000 | 4 | 3 |
+
+- Homozygous = deleted from both haplotypes; heterozygous = haplotype 1
+  only (21 / 19).
+- Selection (seed 916): bins filled rarest first; copies more than 50%
+  inside another annotated copy are never chosen; chosen copies are at
+  least 1 kb apart; genotypes alternate hom/het in coordinate order within
+  a bin.
+- Families: 31 names (RIRE2_I-int 4, SZ-31_LTR 3, others 1–2), by
+  RepeatMasker class LTR/Gypsy 20, DNA/MuDR 7, DNA/TcMar-Stowaway 5,
+  LTR/Copia 2, LINE/L1 2, DNA/En-Spm 2, DNA/hAT-Ac 1 and Satellite 1
+  (TE111569, OSTE26, 969 bp, het). The Satellite copy is skipped by the
+  default non-TE class filter; it is found only with `--include-non-te`.
+- Deleting a copy also trims neighbouring annotated copies
+  (`config/collateral.tsv`, 6 rows; the largest: TE111334 loses 60%). They
+  are not in the truth.
+- Annotation: `config/annotation.gff3` (the lifted RepeatMasker GFF3, 1,133
+  copies, `ID=` = truth `copy_id`, `Class=` present) and
+  `config/annotation.bed` (BED6, name = Target id, no class).
+- One sample, `cov30x_rep1`, on two platforms, each with a reference-only
+  control (`qc/read_stats.tsv`):
+
+  | Platform | Set | Reads | Mean length | N50 | Depth |
+  |---|---|---|---|---|---|
+  | ONT-HQ | reads | 4823 | 11.9 kb | 16.4 kb | 28.7x |
+  | ONT-HQ | control | 5059 | 11.9 kb | 16.3 kb | 30.0x |
+  | HiFi | reads | 3801 | 15.0 kb | 15.1 kb | 28.5x |
+  | HiFi | control | 3976 | 15.0 kb | 15.2 kb | 29.8x |
+
+`tests/longread_absence_panel_test.py` checks the shape: two manifest rows
+with reads and controls, 40 truth rows with the bin and hom/het split,
+every truth copy in both annotation files, the reference checksum, LF-only
+TSVs, and the build check.
+
+### Where it is built
+
+- Workspace pipeline: `make_simulation_new/pipeline/make_chr3_lr_absence/`
+  (see its `README.md`; run `bash pipeline/make_chr3_lr_absence/submit.sh`).
+- Output: `make_simulation_new/results/chr3_lr_absence/`, with `.complete`
+  and `check_result PASS` in `build_info.tsv` (append-only; the last
+  `run_start` block is the current build).
+
+### Use from RelocaTE3
+
+From the repository root (HPCC path; elsewhere, point to your own build):
+
+```bash
+ln -s /rhome/nmath020/wessler_bigdata/rice/make_simulated_genome/make_simulation_new/results/chr3_lr_absence tests/data/longread_absence
+pixi run python -m pytest tests/longread_absence_panel_test.py -o addopts="" -q
+```
+
+`tests/data/longread_absence` is gitignored. Or set
+`RELOCATE3_LR_ABSENCE_PANEL=/path/to/chr3_lr_absence`. Without either, the
+panel tests skip and print where they looked.
