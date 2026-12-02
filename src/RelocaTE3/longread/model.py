@@ -477,9 +477,12 @@ NO_COPY = "."
 class RefAbsence:
     """A reference TE copy missing from the reads, or an unmatched deletion.
 
-    ``alt_reads`` are the deletion cluster's reads; ``ref_reads`` are reads
-    aligned continuously across the copy. ``allele_fraction`` = alt / (alt +
-    ref) with the 95% Wilson interval ``[af_low, af_high]``. ``genotype`` is
+    ``alt_reads_raw`` are the deletion cluster's reads; ``alt_reads`` those
+    of them long enough to have been ref reads (read length incl. clips at
+    least the copy plus the flank on each side, see
+    :func:`RelocaTE3.longread.absence.genotype_absences`); ``ref_reads``
+    are reads aligned continuously across the copy and its flanks.
+    ``allele_fraction`` = alt / (alt + ref) with the 95% Wilson interval ``[af_low, af_high]``. ``genotype`` is
     one of :data:`ABSENCE_GENOTYPES` and ``genotype_lr`` its natural-log
     margin over the runner-up. A deletion cluster that matches no annotated
     copy has ``genotype`` ``unannotated_deletion``, the copy fields
@@ -496,15 +499,18 @@ class RefAbsence:
         strand: Copy strand (``+``, ``-``, ``.``), or ``.``.
         del_start: Deletion cluster span start (lower median of starts).
         del_end: Deletion cluster span end (lower median of ends).
-        alt_reads: Distinct reads supporting the deletion.
+        alt_reads: Distinct reads supporting the deletion, long enough to
+            have been ref reads (used for the AF and class).
+        alt_reads_raw: All distinct reads supporting the deletion.
         ref_reads: Distinct reads crossing the copy intact.
         allele_fraction: alt / (alt + ref), 0.0 at depth 0.
         af_low: Wilson interval low bound.
         af_high: Wilson interval high bound.
         genotype: Class, one of :data:`ABSENCE_GENOTYPES`.
         genotype_lr: Likelihood margin of the class (>= 0).
-        n_cigar: Alt reads with CIGAR deletion evidence.
-        n_split: Alt reads with split-read deletion evidence.
+        n_cigar: Raw alt reads with CIGAR deletion evidence.
+        n_split: Raw alt reads with split-read evidence only
+            (``n_cigar + n_split == alt_reads_raw``).
     """
 
     copy_id: str
@@ -517,6 +523,7 @@ class RefAbsence:
     del_start: int
     del_end: int
     alt_reads: int
+    alt_reads_raw: int
     ref_reads: int
     allele_fraction: float
     af_low: float
@@ -533,7 +540,8 @@ class RefAbsence:
             ValueError: On an unknown class; copy fields that are not all
                 ``.``/0 for ``unannotated_deletion`` or that are ``.`` /
                 empty for a matched copy; an empty deletion interval;
-                negative counts; unordered fractions; a negative margin.
+                negative counts; ``alt_reads > alt_reads_raw`` or
+                ``n_cigar + n_split != alt_reads_raw``; unordered fractions; a negative margin.
         """
         what = f"absence {self.copy_id} at {self.sequence_id}:{self.del_start}"
         if self.genotype not in ABSENCE_GENOTYPES:
@@ -561,6 +569,13 @@ class RefAbsence:
                              f"[{self.del_start}, {self.del_end})")  # fmt: skip
         if min(self.alt_reads, self.ref_reads, self.n_cigar, self.n_split) < 0:
             raise ValueError(f"{what}: negative read count")
+        if self.alt_reads > self.alt_reads_raw:
+            raise ValueError(f"{what}: alt_reads {self.alt_reads} exceeds "
+                             f"alt_reads_raw {self.alt_reads_raw}")  # fmt: skip
+        if self.n_cigar + self.n_split != self.alt_reads_raw:
+            raise ValueError(f"{what}: n_cigar + n_split ({self.n_cigar} + "
+                             f"{self.n_split}) != alt_reads_raw "
+                             f"{self.alt_reads_raw}")  # fmt: skip
         if not (0.0 <= self.af_low <= self.allele_fraction <= self.af_high <= 1.0):
             raise ValueError(
                 f"{what}: need 0 <= af_low <= allele_fraction <= af_high <= 1, "

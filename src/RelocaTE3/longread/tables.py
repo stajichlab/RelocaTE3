@@ -96,9 +96,9 @@ GENOTYPE_COLUMNS = (
 )  # fmt: skip
 REF_ABSENCE_COLUMNS = (
     "copy_id", "family", "name", "sequence_id", "copy_start", "copy_end",
-    "strand", "del_start", "del_end", "alt_reads", "ref_reads",
-    "allele_fraction", "af_low", "af_high", "genotype", "genotype_lr",
-    "n_cigar", "n_split",
+    "strand", "del_start", "del_end", "alt_reads", "alt_reads_raw",
+    "ref_reads", "allele_fraction", "af_low", "af_high", "genotype",
+    "genotype_lr", "n_cigar", "n_split",
 )  # fmt: skip
 PASS = "PASS"
 EMPTY = "."  # written for an empty tsd, families or split_from
@@ -763,7 +763,8 @@ def read_genotypes(
 def _ref_absence_fields(a: RefAbsence) -> tuple[object, ...]:
     return (
         a.copy_id, a.family, a.name, a.sequence_id, a.copy_start, a.copy_end,
-        a.strand, a.del_start, a.del_end, a.alt_reads, a.ref_reads,
+        a.strand, a.del_start, a.del_end, a.alt_reads, a.alt_reads_raw,
+        a.ref_reads,
         _fraction(a.allele_fraction), _fraction(a.af_low),
         _fraction(a.af_high), a.genotype, _fraction(a.genotype_lr),
         a.n_cigar, a.n_split,
@@ -782,14 +783,15 @@ def _ref_absence_from(f: list[str]) -> RefAbsence:
         del_start=int(f[7]),
         del_end=int(f[8]),
         alt_reads=int(f[9]),
-        ref_reads=int(f[10]),
-        allele_fraction=float(f[11]),
-        af_low=float(f[12]),
-        af_high=float(f[13]),
-        genotype=f[14],
-        genotype_lr=float(f[15]),
-        n_cigar=int(f[16]),
-        n_split=int(f[17]),
+        alt_reads_raw=int(f[10]),
+        ref_reads=int(f[11]),
+        allele_fraction=float(f[12]),
+        af_low=float(f[13]),
+        af_high=float(f[14]),
+        genotype=f[15],
+        genotype_lr=float(f[16]),
+        n_cigar=int(f[17]),
+        n_split=int(f[18]),
     )
 
 

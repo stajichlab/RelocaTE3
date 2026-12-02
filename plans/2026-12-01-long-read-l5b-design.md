@@ -51,21 +51,30 @@ New `longread/absence.py`, `RefAbsence` model, `lr-ref-absence` table,
    >= 50 bp; two alignments of one read on the same strand, collinear on
    the read (query gap < 50 bp) with a reference gap >= 50 bp (as L2's
    split-insert pairing). One read's pieces within 20 bp merge.
+   Deletions longer than `--max-del` (50 kb; the longest MSU7 copy is
+   37.4 kb) are dropped (stats `too_long`).
 2. **Clustering:** same sequence; starts within the read type's cluster
    window and ends within it; span = lower median of starts and of ends;
-   alt reads = distinct reads.
+   alt reads = distinct reads. Several clusters stay open (a deletion joins
+   the open cluster with the nearest median end), so interleaved noise or
+   nested alleles do not split an event. One evidence kind per read
+   (CIGAR before split).
 3. **Matching:** annotated copies (all families by default); a cluster
    matches a copy at >= 80% reciprocal overlap (best overlap, then smaller
    id). Unmatched clusters are written as `unannotated_deletion`, never
    absences. Overlapping copies are matched independently (one deletion
-   removing both matches both).
+   removing both matches both). Several clusters matching one copy are
+   merged into one row before genotyping (read union; span of the cluster
+   with the most reads).
 4. **Genotype** (L5's `wilson_interval` and `classify`): alt = cluster
    reads; ref = reads aligned continuously across both copy boundaries
    with >= 100 bp outside each and no deletion >= 50 bp inside the copy.
    Classes homozygous / heterozygous / `somatic_loss` (reported, not gated)
-   / other. Very long copies get fewer ref reads (reads stopping inside).
+   / other. Very long copies get fewer ref reads (reads stopping inside),
+   so only alt reads at least copy + 2 x flank long count for the AF
+   (`alt_reads`); all alt reads are `alt_reads_raw`.
 5. **Output** `<sample>.ref_absence.tsv.gz`: copy id, family, sequence,
-   start, end, strand, cluster span, alt, ref, AF, af_low, af_high, class,
+   start, end, strand, cluster span, alt, alt raw, ref, AF, af_low, af_high, class,
    margin, evidence counts (CIGAR, split); metadata read_type,
    reference_id, annotation name and sha256.
 

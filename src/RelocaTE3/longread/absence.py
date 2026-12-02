@@ -34,7 +34,7 @@ with L5's :func:`~RelocaTE3.longread.genotype.wilson_interval` and
 alt reads are the cluster's reads, ref reads those aligned continuously
 across the copy (:func:`count_copy_ref_reads`). Deletions longer than
 ``max_del`` (default 50 kb) are dropped as large SVs, and when several
-clusters match one copy :func:`best_per_copy` keeps one row for it.
+clusters match one copy :func:`merge_per_copy` merges them into one row.
 
 Coordinates are 0-based half-open on the reference; query coordinates are
 in read orientation and count hard clips (as in
@@ -67,6 +67,9 @@ MERGE_DIST = 20
 MIN_PIECE = 10
 MAX_QUERY_GAP = 50
 MIN_OVERLAP = 0.8
+KINDS = ("cigar", "split")
+#: Slack on the float bounds of the copy index in :func:`match_copies`.
+_EPS = 1e-9
 
 STATS_KEYS = (
     "records", "unmapped", "secondary", "no_cigar", "skipped_mapq", "cigar",
@@ -89,6 +92,9 @@ class DeletionEvidence:
         end: 0-based exclusive end of the deletion.
         kind: ``cigar`` (inside one alignment) or ``split`` (between two).
         mapq: MAPQ of the alignment; for ``split`` the lower of the two.
+        read_length: Read length including hard and soft clips (0 when
+            unknown); used to decide which alt reads could have been ref
+            reads (:func:`genotype_absences`).
     """
 
     read_id: str
@@ -97,20 +103,24 @@ class DeletionEvidence:
     end: int
     kind: str
     mapq: int
+    read_length: int = 0
 
     def __post_init__(self) -> None:
         """Reject an empty interval or an unknown kind.
 
         Raises:
-            ValueError: If ``end <= start``, ``start < 0`` or ``kind`` is
-                not ``cigar``/``split``.
+            ValueError: If ``end <= start``, ``start < 0``, ``kind`` is
+                not ``cigar``/``split`` or ``read_length`` is negative.
         """
         if self.start < 0 or self.end <= self.start:
             raise ValueError(f"read {self.read_id}: bad deletion "
                              f"[{self.start}, {self.end})")  # fmt: skip
-        if self.kind not in ("cigar", "split"):
+        if self.kind not in KINDS:
             raise ValueError(f"read {self.read_id}: kind {self.kind!r} not in "
-                             "('cigar', 'split')")  # fmt: skip
+                             f"{KINDS}")  # fmt: skip
+        if self.read_length < 0:
+            raise ValueError(f"read {self.read_id}: negative read_length "
+                             f"{self.read_length}")  # fmt: skip
 
 
 def _keep(
@@ -124,6 +134,24 @@ def _keep(
 
 def _order(d: DeletionEvidence) -> tuple[str, int, int, str, str]:
     return (d.sequence_id, d.start, d.end, d.read_id, d.kind)
+
+
+def _open(
+    bam: str | os.PathLike[str], reference_fasta: str | os.PathLike[str] | None
+) -> pysam.AlignmentFile:
+    """Open a BAM/CRAM (format detected by pysam).
+
+    A ``.cram`` needs ``reference_fasta``: without it htslib would look the
+    reference up by MD5, possibly over the network.
+
+    Raises:
+        ValueError: A ``.cram`` without ``reference_fasta``.
+    """
+    path = os.fspath(bam)
+    if path.lower().endswith(".cram") and reference_fasta is None:
+        raise ValueError(f"reading CRAM {path} needs reference_fasta")
+    ref = None if reference_fasta is None else os.fspath(reference_fasta)
+    return pysam.AlignmentFile(path, reference_filename=ref)
 
 
 def deletion_spans(
@@ -190,10 +218,17 @@ def deletions_from_alignment(
     spans = deletion_spans(aln.cigartuples or [], aln.reference_start,
                            min_del=min_del, merge_dist=merge_dist,
                            min_piece=min_piece)  # fmt: skip
+    length = aln.infer_read_length() or 0
     return [
         DeletionEvidence(
-            aln.query_name, aln.reference_name, s, e, "cigar", aln.mapping_quality
-        )
+            aln.query_name,
+            aln.reference_name,
+            s,
+            e,
+            "cigar",
+            aln.mapping_quality,
+            length,
+        )  # fmt: skip
         for s, e in _short_enough(spans, max_del)
     ]
 
@@ -251,7 +286,7 @@ def split_deletions(
 
     Returns:
         ``split`` evidence sorted by ``(sequence, start, end)``; MAPQ is the
-        lower of the pair's.
+        lower of the pair's, the read length the larger of the pair's.
     """
     groups: dict[tuple[str, str], list[PlacementRecord]] = {}
     for rec in placements_of_one_read:
@@ -278,7 +313,8 @@ def split_deletions(
                 continue
             a, b = group[i], group[j]
             out.append(DeletionEvidence(a.read_id, a.locus.sequence_id, start,
-                                        end, "split", min(a.mapq, b.mapq)))  # fmt: skip
+                                        end, "split", min(a.mapq, b.mapq),
+                                        max(a.read_length, b.read_length)))  # fmt: skip
     out.sort(key=_order)
     return out
 
@@ -311,7 +347,7 @@ def collect_deletions(
     Args:
         bam: BAM, or CRAM when the suffix is ``.cram``; read in file order,
             no index needed.
-        reference_fasta: Reference FASTA; required to decode a CRAM.
+        reference_fasta: Reference FASTA; required for a ``.cram``.
         min_mapq: Lowest MAPQ kept.
         min_del: Shortest deletion kept (merged span or reference gap).
         max_del: Longest deletion kept (None: no limit).
@@ -332,14 +368,7 @@ def collect_deletions(
             record has clips inside its CIGAR.
     """
     counts = dict.fromkeys(STATS_KEYS, 0)
-    path = os.fspath(bam)
-    if path.lower().endswith(".cram"):
-        if reference_fasta is None:
-            raise ValueError(f"reading CRAM {path} needs reference_fasta")
-        fh = pysam.AlignmentFile(path, "rc",
-                                 reference_filename=os.fspath(reference_fasta))  # fmt: skip
-    else:
-        fh = pysam.AlignmentFile(path, "rb")
+    fh = _open(bam, reference_fasta)
     # (read_id, sequence, start, end, kind) -> evidence; the highest MAPQ
     # wins when one read shows the same deletion twice.
     found: dict[tuple[str, str, int, int, str], DeletionEvidence] = {}
@@ -396,34 +425,94 @@ def collect_deletions(
 class DeletionCluster:
     """Deletion evidence from several reads at one place.
 
+    One evidence kind per read: a read with both ``cigar`` and ``split``
+    evidence in the cluster counts as ``cigar`` (the more precise one), so
+    ``n_cigar + n_split`` is the number of reads.
+
     Attributes:
         sequence_id: Reference sequence name.
         start: Lower median of the members' starts.
         end: Lower median of the members' ends.
         read_ids: Distinct member read ids, sorted.
-        n_cigar: Distinct reads with ``cigar`` evidence in the cluster.
-        n_split: Distinct reads with ``split`` evidence in the cluster.
+        kinds: Evidence kind of each read, parallel to ``read_ids``.
+        read_lengths: Read length of each read (incl. clips), parallel to
+            ``read_ids``.
     """
 
     sequence_id: str
     start: int
     end: int
     read_ids: tuple[str, ...]
-    n_cigar: int
-    n_split: int
+    kinds: tuple[str, ...]
+    read_lengths: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        """Reject parallel tuples of other lengths or an unknown kind.
+
+        Raises:
+            ValueError: If ``kinds`` or ``read_lengths`` does not have one
+                entry per read, or a kind is not ``cigar``/``split``.
+        """
+        n = len(self.read_ids)
+        if len(self.kinds) != n or len(self.read_lengths) != n:
+            raise ValueError(f"cluster {self.sequence_id}:{self.start}: kinds "
+                             f"and read_lengths need {n} entries, got "
+                             f"{len(self.kinds)} and {len(self.read_lengths)}")  # fmt: skip
+        bad = set(self.kinds) - set(KINDS)
+        if bad:
+            raise ValueError(f"cluster {self.sequence_id}:{self.start}: kind "
+                             f"{sorted(bad)} not in {KINDS}")  # fmt: skip
+
+    @property
+    def n_cigar(self) -> int:
+        """Reads whose evidence is ``cigar``."""
+        return self.kinds.count("cigar")
+
+    @property
+    def n_split(self) -> int:
+        """Reads whose evidence is ``split`` only."""
+        return self.kinds.count("split")
 
 
-def _make_cluster(seq: str, members: list[DeletionEvidence], starts: list[int],
-                  ends: list[int]) -> DeletionCluster:  # fmt: skip
-    mid = (len(members) - 1) // 2
-    return DeletionCluster(
-        sequence_id=seq,
-        start=starts[mid],
-        end=ends[mid],
-        read_ids=tuple(sorted({d.read_id for d in members})),
-        n_cigar=len({d.read_id for d in members if d.kind == "cigar"}),
-        n_split=len({d.read_id for d in members if d.kind == "split"}),
-    )
+def _cluster_of(seq: str, start: int, end: int,
+                reads: dict[str, tuple[str, int]]) -> DeletionCluster:  # fmt: skip
+    ids = tuple(sorted(reads))
+    return DeletionCluster(seq, start, end, ids,
+                           tuple(reads[r][0] for r in ids),
+                           tuple(reads[r][1] for r in ids))  # fmt: skip
+
+
+def _read_facts(members: Iterable[DeletionEvidence]) -> dict[str, tuple[str, int]]:
+    """Read id -> (kind, length): ``cigar`` if any, the largest length."""
+    facts: dict[str, tuple[str, int]] = {}
+    for d in members:
+        kind, length = facts.get(d.read_id, ("split", 0))
+        if d.kind == "cigar":
+            kind = "cigar"
+        facts[d.read_id] = (kind, max(length, d.read_length))
+    return facts
+
+
+class _Open:
+    """A cluster being built: members and their sorted starts and ends."""
+
+    def __init__(self, d: DeletionEvidence) -> None:
+        self.members = [d]
+        self.starts = [d.start]
+        self.ends = [d.end]
+
+    def medians(self) -> tuple[int, int]:
+        mid = (len(self.members) - 1) // 2
+        return self.starts[mid], self.ends[mid]
+
+    def add(self, d: DeletionEvidence) -> None:
+        self.members.append(d)
+        insort(self.starts, d.start)
+        insort(self.ends, d.end)
+
+    def close(self, seq: str) -> DeletionCluster:
+        start, end = self.medians()
+        return _cluster_of(seq, start, end, _read_facts(self.members))
 
 
 def cluster_deletions(
@@ -431,12 +520,18 @@ def cluster_deletions(
 ) -> list[DeletionCluster]:
     """Cluster deletion evidence by position.
 
-    Per sequence, evidence is sorted by ``(start, end, read_id, kind)``. A
-    deletion joins the current cluster when its start is within ``window``
-    of the cluster's lower-median start and its end within ``window`` of
-    its lower-median end; otherwise it opens a new cluster (the current
-    one is closed). The cluster span is the lower medians of its members'
-    starts and ends (taken separately).
+    Per sequence, evidence is sorted by ``(start, end, read_id, kind)`` and
+    several clusters stay open at once, so a deletion with a different end
+    (noise, or a nested allele) sorting among an event's starts does not
+    split the event. For each deletion: open clusters whose lower-median
+    start is more than ``window`` below its start are closed (no later
+    deletion can join them); it then joins the open cluster whose
+    lower-median start is within ``window`` of its start and whose
+    lower-median end is nearest its end, within ``window`` (ties: the
+    earliest opened); otherwise it opens a new cluster. The cluster span
+    is the lower medians of its members' starts and ends (taken
+    separately); per read, one evidence kind is kept (see
+    :class:`DeletionCluster`).
 
     Args:
         evidence: Deletion evidence, any order.
@@ -456,22 +551,31 @@ def cluster_deletions(
     out = []
     for seq, items in by_seq.items():
         items.sort(key=_order)
-        members: list[DeletionEvidence] = []
-        starts: list[int] = []
-        ends: list[int] = []
+        live: list[_Open] = []
         for d in items:
-            if members:
-                mid = (len(members) - 1) // 2
-                if (abs(d.start - starts[mid]) <= window
-                        and abs(d.end - ends[mid]) <= window):  # fmt: skip
-                    members.append(d)
-                    insort(starts, d.start)
-                    insort(ends, d.end)
-                    continue
-                out.append(_make_cluster(seq, members, starts, ends))
-            members, starts, ends = [d], [d.start], [d.end]
-        if members:
-            out.append(_make_cluster(seq, members, starts, ends))
+            keep = []
+            for c in live:
+                if c.medians()[0] < d.start - window:
+                    out.append(c.close(seq))
+                else:
+                    keep.append(c)
+            live = keep
+            best: _Open | None = None
+            best_gap = 0
+            for c in live:
+                ms, me = c.medians()
+                gap = abs(d.end - me)
+                if (
+                    abs(d.start - ms) <= window
+                    and gap <= window
+                    and (best is None or gap < best_gap)
+                ):
+                    best, best_gap = c, gap
+            if best is None:
+                live.append(_Open(d))
+            else:
+                best.add(d)
+        out.extend(c.close(seq) for c in live)
     out.sort(key=lambda c: (c.sequence_id, c.start, c.end, c.read_ids))
     return out
 
@@ -492,8 +596,9 @@ def match_copies(
     ``copy_id``. Candidates come from a per-sequence index sorted by copy
     start: a passing copy is at most ``cluster length / min_overlap`` long
     and starts in ``[start - length / min_overlap, end - min_overlap *
-    length]``, so only copies starting there are tested. A copy can be
-    matched by more than one cluster.
+    length]`` (with 1e-9 slack for float rounding, as on the score), so
+    only copies starting there are tested. A copy can be matched by more
+    than one cluster (see :func:`merge_per_copy`).
 
     Args:
         clusters: Deletion clusters.
@@ -520,15 +625,15 @@ def match_copies(
     for cl in clusters:
         length = cl.end - cl.start
         starts, items = index.get(cl.sequence_id, ([], []))
-        lo = bisect_left(starts, cl.start - length / min_overlap)
-        hi = bisect_right(starts, cl.end - min_overlap * length)
+        lo = bisect_left(starts, cl.start - length / min_overlap - _EPS)
+        hi = bisect_right(starts, cl.end - min_overlap * length + _EPS)
         scored = []
         for copy in items[lo:hi]:
             ov = min(cl.end, copy.end) - max(cl.start, copy.start)
             if ov <= 0:
                 continue
             score = min(ov / length, ov / (copy.end - copy.start))
-            if score >= min_overlap:
+            if score >= min_overlap - _EPS:
                 scored.append((-score, copy.copy_id, copy))
         scored.sort(key=lambda t: (t[0], t[1]))
         if scored:
@@ -538,15 +643,21 @@ def match_copies(
     return out
 
 
-def _open(
-    bam: str | os.PathLike[str], reference_fasta: str | os.PathLike[str] | None
-) -> pysam.AlignmentFile:
-    ref = None if reference_fasta is None else os.fspath(reference_fasta)
-    return pysam.AlignmentFile(os.fspath(bam), reference_filename=ref)
+def _window(lengths: dict[str, int], sequence_id: str, start: int, end: int,
+            flank: int, filename: object) -> tuple[int, int]:  # fmt: skip
+    """``[start - flank, end + flank)`` clamped to the sequence.
+
+    Raises:
+        ValueError: If ``sequence_id`` is not in the alignment file.
+    """
+    if sequence_id not in lengths:
+        raise ValueError(f"sequence {sequence_id!r} is not in {filename!r}")
+    return max(0, start - flank), min(lengths[sequence_id], end + flank)
 
 
 def _ref_read_names(
     fh: pysam.AlignmentFile,
+    lengths: dict[str, int],
     sequence_id: str,
     start: int,
     end: int,
@@ -563,10 +674,7 @@ def _ref_read_names(
     Raises:
         ValueError: If ``sequence_id`` is not in the alignment file.
     """
-    lengths = dict(zip(fh.references, fh.lengths))
-    if sequence_id not in lengths:
-        raise ValueError(f"sequence {sequence_id!r} is not in {fh.filename!r}")
-    lo, hi = max(0, start - flank), min(lengths[sequence_id], end + flank)
+    lo, hi = _window(lengths, sequence_id, start, end, flank, fh.filename)
     names = set()
     for aln in fh.fetch(sequence_id, lo, hi):
         if (aln.is_unmapped or aln.is_secondary or not aln.cigartuples
@@ -624,8 +732,9 @@ def count_copy_ref_reads(
         ValueError: If the copy's sequence is not in the alignment file.
     """
     with _open(bam, reference_fasta) as fh:
+        lengths = dict(zip(fh.references, fh.lengths))
         return len(_ref_read_names(
-            fh, copy.sequence_id, copy.start, copy.end, flank=flank,
+            fh, lengths, copy.sequence_id, copy.start, copy.end, flank=flank,
             min_mapq=min_mapq, min_del=min_del, merge_dist=merge_dist,
             min_piece=min_piece, alt_reads=alt_reads))  # fmt: skip
 
@@ -647,8 +756,13 @@ def genotype_absences(
 ) -> list[RefAbsence]:
     """Genotype each matched (cluster, copy) row and each unmatched cluster.
 
-    Alt reads are the cluster's distinct reads; ref reads are counted as in
-    :func:`count_copy_ref_reads` over the copy, excluding alt reads. AF =
+    Ref reads are counted as in :func:`count_copy_ref_reads` over the copy,
+    excluding all the cluster's reads. A ref read must span the copy plus
+    ``flank`` on each side (the window clamped to the sequence), while an
+    alt read only has to cross the junction, so for a long copy short reads
+    would bias the AF towards the deletion: only alt reads at least as long
+    as that window (read length incl. clips) are counted (``alt_reads``);
+    ``alt_reads_raw`` is all the cluster's distinct reads. AF =
     alt / (alt + ref) (0.0 at depth 0) with :func:`wilson_interval`; the
     class is :func:`classify` of ``(alt, alt + ref)`` with
     ``somatic_insertion`` reported as ``somatic_loss``. An unmatched
@@ -656,9 +770,11 @@ def genotype_absences(
     it were a copy, so its AF is still meaningful, but class
     ``unannotated_deletion``, ``genotype_lr`` 0.0 and ``.``/0 copy fields.
     Regions are read from one open file in ``(sequence, start)`` order.
+    ``n_cigar``/``n_split`` count all the cluster's reads.
 
     Args:
-        matches: Rows from :func:`match_copies`.
+        matches: Rows from :func:`match_copies` (after
+            :func:`merge_per_copy`).
         bam: Coordinate-sorted, indexed BAM/CRAM of the sample.
         reference_fasta: Reference FASTA; needed to read a CRAM.
         flank: Bases a ref read must align outside each copy end.
@@ -669,8 +785,9 @@ def genotype_absences(
         error_rate: Per-read error rate for :func:`classify`.
         somatic_af: Somatic allele fraction for :func:`classify`.
         min_depth: Fewest reads to classify; below it the class is ``other``.
-        stats: If given, filled with ``absences`` (rows), ``depth_zero``,
-            ``low_depth`` (depth below ``min_depth``) and a count per class.
+        stats: If given, ``absences`` (rows), ``depth_zero``, ``low_depth``
+            (depth below ``min_depth``), ``alt_ineligible`` (alt reads too
+            short to be ref reads) and a count per class are added.
 
     Returns:
         One :class:`RefAbsence` per row, in the input order.
@@ -689,18 +806,23 @@ def genotype_absences(
         return (copy.sequence_id, copy.start, copy.end)
 
     refs = [0] * len(matches)
+    need = [0] * len(matches)
     with _open(bam, reference_fasta) as fh:
+        lengths = dict(zip(fh.references, fh.lengths))
         for i in sorted(range(len(matches)), key=region):
             seq, start, end = region(i)
+            lo, hi = _window(lengths, seq, start, end, flank, fh.filename)
+            need[i] = hi - lo
             refs[i] = len(_ref_read_names(
-                fh, seq, start, end, flank=flank, min_mapq=min_mapq,
+                fh, lengths, seq, start, end, flank=flank, min_mapq=min_mapq,
                 min_del=min_del, merge_dist=merge_dist, min_piece=min_piece,
                 alt_reads=set(matches[i][0].read_ids)))  # fmt: skip
     counts = dict.fromkeys(("absences", "depth_zero", "low_depth",
-                            *ABSENCE_GENOTYPES), 0)  # fmt: skip
+                            "alt_ineligible", *ABSENCE_GENOTYPES), 0)  # fmt: skip
     out = []
-    for (cl, copy), ref in zip(matches, refs):
-        alt = len(cl.read_ids)
+    for (cl, copy), ref, n in zip(matches, refs, need):
+        raw = len(cl.read_ids)
+        alt = sum(length >= n for length in cl.read_lengths)
         depth = alt + ref
         low, high = wilson_interval(alt, depth)
         cls, margin = classify(alt, depth, error_rate=error_rate,
@@ -717,7 +839,8 @@ def genotype_absences(
         out.append(RefAbsence(
             copy_id=cid, family=fam, name=name, sequence_id=cl.sequence_id,
             copy_start=cstart, copy_end=cend, strand=strand,
-            del_start=cl.start, del_end=cl.end, alt_reads=alt, ref_reads=ref,
+            del_start=cl.start, del_end=cl.end, alt_reads=alt,
+            alt_reads_raw=raw, ref_reads=ref,
             allele_fraction=alt / depth if depth else 0.0, af_low=low,
             af_high=high, genotype=cls, genotype_lr=margin,
             n_cigar=cl.n_cigar, n_split=cl.n_split,
@@ -725,38 +848,68 @@ def genotype_absences(
         counts["absences"] += 1
         counts["depth_zero"] += depth == 0
         counts["low_depth"] += depth < min_depth
+        counts["alt_ineligible"] += raw - alt
         counts[cls] += 1
     if stats is not None:
-        stats.update(counts)
+        for key, value in counts.items():
+            stats[key] = stats.get(key, 0) + value
     return out
 
 
-def best_per_copy(rows: Iterable[RefAbsence]) -> list[RefAbsence]:
-    """Keep one row per annotated copy when several clusters matched it.
+def _overlap_score(cl: DeletionCluster, copy: RefCopy) -> float:
+    ov = min(cl.end, copy.end) - max(cl.start, copy.start)
+    return max(0, ov) / max(cl.end - cl.start, copy.end - copy.start)
 
-    Among the rows of one ``copy_id`` the kept row has the most alt reads;
-    ties go to the larger reciprocal overlap of the deletion and the copy
-    (``min(overlap / deletion length, overlap / copy length)``), then the
-    smaller ``del_start``. Unannotated rows (copy id ``.``) are all kept.
+
+def merge_per_copy(
+    matches: Iterable[tuple[DeletionCluster, RefCopy | None]],
+) -> list[tuple[DeletionCluster, RefCopy | None]]:
+    """Merge the clusters matched to one copy into one row.
+
+    Several clusters can match one copy (e.g. CIGAR and split evidence with
+    breakpoints more than a window apart). Their rows become one: reads are
+    the union (a read's kind is ``cigar`` if it is ``cigar`` in any of the
+    clusters; its length the largest), and the span is that of the cluster
+    with the most reads (ties: larger reciprocal overlap with the copy,
+    then smaller start, then smaller end). Run it before
+    :func:`genotype_absences`, so ref reads exclude every merged alt read.
+    Rows of different copies stay apart, so one cluster matching two
+    nested copies still gives two rows; unmatched rows are kept as they
+    are.
 
     Args:
-        rows: Rows from :func:`genotype_absences`.
+        matches: Rows from :func:`match_copies`.
 
     Returns:
-        The kept rows in their input order.
+        One row per copy (at its first row's position) and every unmatched
+        row, in input order.
     """
-    rows = list(rows)
-
-    def rank(r: RefAbsence) -> tuple[int, float, int]:
-        ov = min(r.del_end, r.copy_end) - max(r.del_start, r.copy_start)
-        recip = max(0, ov) / max(r.del_end - r.del_start, r.copy_end - r.copy_start)
-        return (r.alt_reads, recip, -r.del_start)
-
-    best: dict[str, int] = {}
-    for i, r in enumerate(rows):
-        if r.copy_id == NO_COPY:
+    rows = list(matches)
+    groups: dict[str, list[DeletionCluster]] = {}
+    for cl, copy in rows:
+        if copy is not None:
+            groups.setdefault(copy.copy_id, []).append(cl)
+    out: list[tuple[DeletionCluster, RefCopy | None]] = []
+    done: set[str] = set()
+    for cl, copy in rows:
+        if copy is None:
+            out.append((cl, None))
             continue
-        if r.copy_id not in best or rank(r) > rank(rows[best[r.copy_id]]):
-            best[r.copy_id] = i
-    keep = set(best.values())
-    return [r for i, r in enumerate(rows) if r.copy_id == NO_COPY or i in keep]
+        if copy.copy_id in done:
+            continue
+        done.add(copy.copy_id)
+        group = groups[copy.copy_id]
+        if len(group) == 1:
+            out.append((cl, copy))
+            continue
+        span = min(group, key=lambda c: (-len(c.read_ids),
+                                         -_overlap_score(c, copy), c.start, c.end))  # fmt: skip
+        facts: dict[str, tuple[str, int]] = {}
+        for c in group:
+            for rid, kind, length in zip(c.read_ids, c.kinds, c.read_lengths):
+                old_kind, old_len = facts.get(rid, ("split", 0))
+                facts[rid] = ("cigar" if "cigar" in (kind, old_kind) else "split",
+                              max(length, old_len))  # fmt: skip
+        out.append((_cluster_of(span.sequence_id, span.start, span.end, facts),
+                    copy))  # fmt: skip
+    return out

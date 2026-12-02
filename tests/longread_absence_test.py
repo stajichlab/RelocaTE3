@@ -13,10 +13,10 @@ import pysam
 import pytest
 
 from RelocaTE3.longread.absence import (
-    DeletionCluster, DeletionEvidence, best_per_copy, cluster_deletions,
+    DeletionCluster, DeletionEvidence, cluster_deletions,
     collect_deletions,
     count_copy_ref_reads, deletions_from_alignment, genotype_absences,
-    match_copies, split_deletions,
+    match_copies, merge_per_copy, split_deletions,
 )  # fmt: skip
 from RelocaTE3.longread.model import ReadType, RefAbsence
 from RelocaTE3.longread.placements import placement_from_segment
@@ -58,7 +58,7 @@ def test_cigar_deletion_300bp():
     # 1000M at 1000 -> ref [1000, 2000); 300D -> [2000, 2300).
     aln = _aln(1000, [(M, 1000), (D, 300), (M, 1000)], mapq=42)
     assert deletions_from_alignment(aln) == [
-        DeletionEvidence("r1", "Chr3", 2000, 2300, "cigar", 42)
+        DeletionEvidence("r1", "Chr3", 2000, 2300, "cigar", 42, 2000)
     ]
 
 
@@ -71,7 +71,7 @@ def test_two_30bp_pieces_10bp_apart_merge():
     # one deletion [2000, 2070), span 70 >= 50 (the 10 matched bases count).
     aln = _aln(1000, [(M, 1000), (D, 30), (M, 10), (D, 30), (M, 1000)])
     assert deletions_from_alignment(aln) == [
-        DeletionEvidence("r1", "Chr3", 2000, 2070, "cigar", 60)
+        DeletionEvidence("r1", "Chr3", 2000, 2070, "cigar", 60, 2010)
     ]
 
 
@@ -131,7 +131,7 @@ def test_split_pair_forward():
     a = _rec(1000, [(M, 1500), (S, 1500)], mapq=50)
     b = _rec(4500, [(H, 1500), (M, 1500)], mapq=40, flag=SUPPLEMENTARY)
     assert split_deletions([b, a]) == [
-        DeletionEvidence("r1", "Chr3", 2500, 4500, "split", 40)
+        DeletionEvidence("r1", "Chr3", 2500, 4500, "split", 40, 3000)
     ]
 
 
@@ -143,7 +143,7 @@ def test_split_pair_reverse():
     b = _rec(1000, [(M, 1500), (S, 1500)], flag=REVERSE)
     assert (a.query_start, a.query_end, b.query_start) == (0, 1500, 1500)
     assert split_deletions([a, b]) == [
-        DeletionEvidence("r1", "Chr3", 2500, 4500, "split", 60)
+        DeletionEvidence("r1", "Chr3", 2500, 4500, "split", 60, 3000)
     ]
 
 
@@ -153,6 +153,17 @@ def test_split_pair_longer_than_max_del_dropped():
     b = _rec(4500, [(H, 1500), (M, 1500)], flag=SUPPLEMENTARY)
     assert len(split_deletions([a, b], max_del=2000)) == 1
     assert split_deletions([a, b], max_del=1999) == []
+
+
+def test_split_several_a_pick_one_b_nearest_wins():
+    # A1 read [0,1500) ref [1000,2500); A2 read [0,1480) ref [500,1980);
+    # B read [1500,3000) ref [4500,6000). A2's first passing partner is B
+    # (A1 lies left of A2's end on the reference), and so is A1's. Both
+    # pick B: the A with the larger query_end (A1) wins -> [2500, 4500).
+    a1 = _rec(1000, [(M, 1500), (S, 1500)])
+    a2 = _rec(500, [(M, 1480), (S, 1520)], flag=SUPPLEMENTARY)
+    b = _rec(4500, [(H, 1500), (M, 1500)], flag=SUPPLEMENTARY)
+    assert [(d.start, d.end) for d in split_deletions([b, a2, a1])] == [(2500, 4500)]
 
 
 def test_split_opposite_strands_not_paired():
@@ -240,10 +251,10 @@ def test_collect_deletions_filters_merges_and_orders(tmp_path):
     stats: dict[str, int] = {}
     got = collect_deletions(bam, stats=stats)
     assert got == [
-        DeletionEvidence("c1", "Chr3", 2000, 2300, "cigar", 60),
-        DeletionEvidence("c2", "Chr3", 2000, 2300, "cigar", 60),
-        DeletionEvidence("x", "Chr3", 2000, 2300, "cigar", 60),
-        DeletionEvidence("s1", "Chr3", 2500, 4500, "split", 60),
+        DeletionEvidence("c1", "Chr3", 2000, 2300, "cigar", 60, 2000),
+        DeletionEvidence("c2", "Chr3", 2000, 2300, "cigar", 60, 2000),
+        DeletionEvidence("x", "Chr3", 2000, 2300, "cigar", 60, 3000),
+        DeletionEvidence("s1", "Chr3", 2500, 4500, "split", 60, 3000),
     ]
     assert stats["records"] == 12
     assert stats["secondary"] == 1
@@ -252,6 +263,25 @@ def test_collect_deletions_filters_merges_and_orders(tmp_path):
     assert stats["split"] == 1
     assert stats["split_duplicate"] == 1
     assert stats["buffered_reads"] == 3
+
+
+def test_collect_deletions_reverse_split_with_hard_clips(tmp_path):
+    # Reverse-strand read of 3000: primary 1500M1500S at 1000 (read
+    # [1500, 3000)) and a hard-clipped supplementary 1500H1500M at 4500
+    # (read [0, 1500)). Deletion [B.end, A.start) = [2500, 4500); the read
+    # length counts the hard clip.
+    reads = [
+        _aln(1000, [(M, 1500), (S, 1500)], name="rv", flag=REVERSE, sa=True),
+        _aln(4500, [(H, 1500), (M, 1500)], name="rv", sa=True,
+             flag=REVERSE | SUPPLEMENTARY, mapq=50),
+    ]  # fmt: skip
+    path = tmp_path / "rv.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        for a in reads:
+            fh.write(a)
+    assert collect_deletions(path) == [
+        DeletionEvidence("rv", "Chr3", 2500, 4500, "split", 50, 3000)
+    ]
 
 
 def test_collect_deletions_min_mapq_option(tmp_path):
@@ -286,8 +316,14 @@ def test_collect_deletions_default_too_long_zero(tmp_path):
 # --- cluster_deletions ------------------------------------------------------
 
 
-def _ev(read, start, end, kind="cigar", seq="Chr3"):
-    return DeletionEvidence(read, seq, start, end, kind, 60)
+def _ev(read, start, end, kind="cigar", seq="Chr3", length=0):
+    return DeletionEvidence(read, seq, start, end, kind, 60, length)
+
+
+def _dc(seq, start, end, reads, kinds, lengths=None):
+    lengths = (0,) * len(reads) if lengths is None else lengths
+    return DeletionCluster(seq, start, end, tuple(reads), tuple(kinds),
+                           tuple(lengths))  # fmt: skip
 
 
 def test_cluster_joins_within_window_and_splits_beyond():
@@ -300,13 +336,14 @@ def test_cluster_joins_within_window_and_splits_beyond():
     ]
     got = cluster_deletions(ev, window=50)
     # Chr3 first cluster: starts [2000, 2000, 2010] -> lower median 2000;
-    # ends [2290, 2300, 2300] -> 2300. n_cigar = reads with cigar
-    # evidence (r1), n_split = reads with split evidence (r1, r2).
+    # ends [2290, 2300, 2300] -> 2300. One evidence per read: r1 keeps its
+    # cigar evidence (cigar before split), r2 its split -> 1 cigar, 1 split.
     assert got == [
-        DeletionCluster("Chr1", 2000, 2300, ("r4",), 1, 0),
-        DeletionCluster("Chr3", 2000, 2300, ("r1", "r2"), 1, 2),
-        DeletionCluster("Chr3", 2200, 2500, ("r3",), 1, 0),
+        _dc("Chr1", 2000, 2300, ("r4",), ("cigar",)),
+        _dc("Chr3", 2000, 2300, ("r1", "r2"), ("cigar", "split")),
+        _dc("Chr3", 2200, 2500, ("r3",), ("cigar",)),
     ]
+    assert (got[1].n_cigar, got[1].n_split) == (1, 1)
 
 
 def test_cluster_end_must_also_be_within_window():
@@ -314,12 +351,66 @@ def test_cluster_end_must_also_be_within_window():
     assert [(c.start, c.end) for c in got] == [(2000, 2300), (2000, 2400)]
 
 
+def test_cluster_interleaved_noise_does_not_split_event():
+    # Five reads delete ~[1000, 6000); a noise read [1003, 1060) sorts among
+    # their starts. Its end is far from 6000, so it opens its own cluster
+    # while the event's cluster stays open. Event starts 1000,1001,1002,
+    # 1004,1005 -> lower median 1002; ends 6000..6004 -> 6002.
+    starts = (1000, 1001, 1002, 1004, 1005)
+    ev = [_ev(f"r{i}", s, 6000 + i) for i, s in enumerate(starts)]
+    ev.append(_ev("noise", 1003, 1060))
+    assert cluster_deletions(ev, window=50) == [
+        _dc("Chr3", 1002, 6002, ("r0", "r1", "r2", "r3", "r4"), ("cigar",) * 5),
+        _dc("Chr3", 1003, 1060, ("noise",), ("cigar",)),
+    ]
+
+
+def test_cluster_nested_alleles_two_clusters():
+    # Allele A [1000+i, 6000+i) and allele B [1000+i, 3000+i), i = 0..3:
+    # sorted by (start, end) they alternate B, A, B, A, ... Each joins the
+    # open cluster with the nearest median end. Lower medians: A starts
+    # 1000..1003 -> 1001, ends -> 6001; B -> 1001, 3001.
+    ev = [_ev(f"a{i}", 1000 + i, 6000 + i) for i in range(4)]
+    ev += [_ev(f"b{i}", 1000 + i, 3000 + i) for i in range(4)]
+    assert cluster_deletions(ev, window=50) == [
+        _dc("Chr3", 1001, 3001, ("b0", "b1", "b2", "b3"), ("cigar",) * 4),
+        _dc("Chr3", 1001, 6001, ("a0", "a1", "a2", "a3"), ("cigar",) * 4),
+    ]
+
+
+def test_cluster_retires_clusters_left_behind():
+    # [1000, 2000) closes once a start passes 1000 + window; a later
+    # deletion with the same end does not join it.
+    ev = [_ev("a", 1000, 2000), _ev("b", 1100, 2000)]
+    assert [(c.start, c.read_ids) for c in cluster_deletions(ev, window=50)] == [
+        (1000, ("a",)), (1100, ("b",))]  # fmt: skip
+
+
+def test_cluster_one_evidence_per_read_and_read_lengths():
+    # r1 has split and cigar evidence: one read, kind cigar; its length is
+    # the larger of its records'.
+    ev = [_ev("r1", 2000, 2300, "split", length=5000),
+          _ev("r1", 2001, 2300, "cigar", length=5000),
+          _ev("r2", 2002, 2301, "split", length=4000)]  # fmt: skip
+    (c,) = cluster_deletions(ev, window=50)
+    assert (c.read_ids, c.kinds, c.read_lengths) == (
+        ("r1", "r2"), ("cigar", "split"), (5000, 4000))  # fmt: skip
+    assert (c.n_cigar, c.n_split) == (1, 1)
+
+
+def test_cluster_rejects_mismatched_fields():
+    with pytest.raises(ValueError, match="kinds"):
+        DeletionCluster("Chr3", 0, 10, ("a", "b"), ("cigar",), (0, 0))
+    with pytest.raises(ValueError, match="kind"):
+        DeletionCluster("Chr3", 0, 10, ("a",), ("other",), (0,))
+
+
 def test_cluster_span_is_lower_median():
     # Starts 2000, 2010, 2020, 2030 joined one by one against the running
     # lower median (2000, 2000, 2010); final lower median of four = 2010.
     ev = [_ev(f"r{i}", 2000 + 10 * i, 3000 + 10 * i) for i in range(4)]
     assert cluster_deletions(ev, window=40) == [
-        DeletionCluster("Chr3", 2010, 3010, ("r0", "r1", "r2", "r3"), 4, 0)
+        _dc("Chr3", 2010, 3010, ("r0", "r1", "r2", "r3"), ("cigar",) * 4)
     ]
 
 
@@ -330,8 +421,11 @@ def _copy(cid, start, end, seq="Chr3", name="Gypsy1"):
     return RefCopy(cid, seq, start, end, name, name, "+")
 
 
-def _cl(start, end, seq="Chr3", reads=("a",)):
-    return DeletionCluster(seq, start, end, reads, len(reads), 0)
+def _cl(start, end, seq="Chr3", reads=("a",), kinds=None, lengths=None):
+    kinds = ("cigar",) * len(reads) if kinds is None else kinds
+    lengths = (100_000,) * len(reads) if lengths is None else lengths
+    return DeletionCluster(seq, start, end, tuple(reads), tuple(kinds),
+                           tuple(lengths))  # fmt: skip
 
 
 def test_match_exact_copy():
@@ -363,6 +457,13 @@ def test_match_unmatched_and_other_sequence():
     c1, c2 = _cl(5000, 7000, seq="Chr9"), _cl(12000, 12500)
     cp = _copy("c1", 5000, 7000)
     assert match_copies([c1, c2], [cp]) == [(c1, None), (c2, None)]
+
+
+def test_match_index_bound_float_tolerance():
+    # Cluster [0, 10), copy [3, 10), min_overlap 0.7: overlap 7 = 0.7 of the
+    # cluster, so it matches, although 0.7 * 10 is 7.000000000000001.
+    c, cp = _cl(0, 10), _copy("c", 3, 10)
+    assert match_copies([c], [cp], min_overlap=0.7) == [(c, cp)]
 
 
 def test_match_rejects_bad_min_overlap():
@@ -439,8 +540,7 @@ def test_genotype_absences_classes(tmp_path):
     pysam.index(str(path))
 
     def cl(start, end, n):
-        return DeletionCluster("Chr3", start, end,
-                               tuple(f"a{start}_{i}" for i in range(n)), n, 0)  # fmt: skip
+        return _cl(start, end, reads=tuple(f"a{start}_{i}" for i in range(n)))
 
     copies = {
         "hom": _copy("hom", 1000, 2000), "het": _copy("het", 4000, 5000),
@@ -474,6 +574,53 @@ def test_genotype_absences_classes(tmp_path):
     assert un.allele_fraction == pytest.approx(2 / 7)
     assert stats["homozygous"] == 1 and stats["unannotated_deletion"] == 1
     assert stats["absences"] == 5
+    # A caller's stats dict is added to, not replaced.
+    genotype_absences(matches, path, stats=stats)
+    assert stats["absences"] == 10 and stats["homozygous"] == 2
+
+
+def test_genotype_absences_counts_only_eligible_alt_reads(tmp_path):
+    # Copy [1000, 6000) (5 kb), flank 100: a ref read must cover [900,
+    # 6100), 5200 bp, so only alt reads of at least 5200 bp are counted.
+    # Alt reads: 3 of 4000 bp, 2 of 6000 bp -> alt 2, alt_reads_raw 5.
+    # Ref reads: 2 crossing [800, 6300). AF = 2 / 4.
+    path = tmp_path / "e.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        for a in _crossing("r", 2, 800, 5500):
+            fh.write(a)
+    pysam.index(str(path))
+    reads = ("s0", "s1", "s2", "l0", "l1")
+    c = _cl(1000, 6000, reads=reads, kinds=("cigar",) * 4 + ("split",),
+            lengths=(4000, 4000, 4000, 6000, 6000))  # fmt: skip
+    (g,) = genotype_absences([(c, _copy("big", 1000, 6000))], path)
+    assert (g.alt_reads, g.alt_reads_raw, g.ref_reads) == (2, 5, 2)
+    assert (g.n_cigar, g.n_split) == (4, 1)
+    # Depth 2 + 2 = 4 < min_depth 5 -> other (the raw count would give 7).
+    assert g.allele_fraction == 0.5 and g.genotype == "other"
+    # A read exactly 5200 bp long is eligible; 5199 is not.
+    c = _cl(1000, 6000, reads=("x", "y"), lengths=(5200, 5199))
+    (g,) = genotype_absences([(c, _copy("big", 1000, 6000))], path)
+    assert (g.alt_reads, g.alt_reads_raw) == (1, 2)
+
+
+def test_genotype_absences_cram_needs_reference(tmp_path):
+    with pytest.raises(ValueError, match="reference_fasta"):
+        genotype_absences([(_cl(1000, 2000), None)], tmp_path / "x.cram")
+
+
+def test_ref_read_rejected_for_merged_deletion_inside_copy(tmp_path):
+    # Copy [5000, 7000). "merged" crosses [4900, 7100) but has D [5500,
+    # 5530), 10M, D [5540, 5570): pieces 30 bp each, 10 bp apart, merge to
+    # [5500, 5570), 70 >= 50 -> not a ref read. "single" has only one 30D.
+    merged = _aln(4000, [(M, 1500), (D, 30), (M, 10), (D, 30), (M, 2500)],
+                  name="merged")  # fmt: skip
+    single = _aln(4000, [(M, 1500), (D, 30), (M, 2510)], name="single")
+    path = tmp_path / "m.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        fh.write(merged)
+        fh.write(single)
+    pysam.index(str(path))
+    assert count_copy_ref_reads(path, _copy("c1", 5000, 7000), alt_reads=()) == 1
 
 
 # --- RefAbsence and the lr-ref-absence table -------------------------------
@@ -483,10 +630,10 @@ def _absences() -> list[RefAbsence]:
     # Values with at most 4 decimals survive the 4 dp text round trip.
     return [
         RefAbsence("c1", "Gypsy1", "Gypsy1_LTR", "Chr3", 5000, 7000, "-",
-                   5001, 6999, 15, 15, 0.5, 0.3315, 0.6685, "heterozygous",
+                   5001, 6999, 15, 15, 15, 0.5, 0.3315, 0.6685, "heterozygous",
                    4.5, 10, 5),
-        RefAbsence(".", ".", ".", "Chr3", 0, 0, ".", 14000, 14500, 2, 5,
-                   0.2857, 0.0822, 0.6411, "unannotated_deletion", 0.0, 2, 0),
+        RefAbsence(".", ".", ".", "Chr3", 0, 0, ".", 14000, 14500, 2, 3, 5,
+                   0.2857, 0.0822, 0.6411, "unannotated_deletion", 0.0, 3, 0),
     ]  # fmt: skip
 
 
@@ -502,6 +649,10 @@ def test_ref_absence_validation():
         RefAbsence(**{**good.__dict__, "del_end": 5001})
     with pytest.raises(ValueError, match="af_low"):
         RefAbsence(**{**good.__dict__, "af_low": 0.6})
+    with pytest.raises(ValueError, match="alt_reads_raw"):
+        RefAbsence(**{**good.__dict__, "alt_reads": 16})
+    with pytest.raises(ValueError, match="n_cigar"):
+        RefAbsence(**{**good.__dict__, "n_split": 4})
 
 
 def test_ref_absence_table_round_trip(tmp_path):
@@ -519,11 +670,11 @@ def test_ref_absence_table_round_trip(tmp_path):
         lines = fh.read().splitlines()
     assert tuple(lines[1].split("\t")) == REF_ABSENCE_COLUMNS == (
         "copy_id", "family", "name", "sequence_id", "copy_start", "copy_end",
-        "strand", "del_start", "del_end", "alt_reads", "ref_reads",
-        "allele_fraction", "af_low", "af_high", "genotype", "genotype_lr",
+        "strand", "del_start", "del_end", "alt_reads", "alt_reads_raw",
+        "ref_reads", "allele_fraction", "af_low", "af_high", "genotype", "genotype_lr",
         "n_cigar", "n_split",
     )  # fmt: skip
-    assert lines[2].split("\t")[11:16] == [
+    assert lines[2].split("\t")[12:17] == [
         "0.5000", "0.3315", "0.6685", "heterozygous", "4.5000"]  # fmt: skip
 
 
@@ -538,39 +689,41 @@ def test_read_ref_absences_requires_annotation_metadata(tmp_path):
         read_ref_absences(path)
 
 
-# --- best_per_copy ----------------------------------------------------------
+# --- merge_per_copy ---------------------------------------------------------
 
 
-def _row(cid, del_start, del_end, alt, *, cstart=5000, cend=7000):
-    if cid == ".":
-        return RefAbsence(".", ".", ".", "Chr3", 0, 0, ".", del_start, del_end,
-                          alt, 0, 1.0, 0.5, 1.0, "unannotated_deletion", 0.0,
-                          alt, 0)  # fmt: skip
-    return RefAbsence(cid, "Gypsy1", "Gypsy1", "Chr3", cstart, cend, "+",
-                      del_start, del_end, alt, 0, 1.0, 0.5, 1.0, "homozygous",
-                      3.0, alt, 0)  # fmt: skip
+def test_merge_per_copy_unions_reads_and_takes_largest_cluster_span():
+    # Two clusters on copy c1 [5000, 7000): a (2 reads, a1 cigar, s split)
+    # and b (3 reads, s cigar). Union: a1, b1, b2, s; s is cigar in b, so
+    # 4 cigar, 0 split: s counts once, as cigar. Span from b (most reads).
+    cp, other = _copy("c1", 5000, 7000), _copy("c2", 9000, 9500)
+    a = _cl(5000, 7000, reads=("a1", "s"), kinds=("cigar", "split"),
+            lengths=(6000, 7000))  # fmt: skip
+    b = _cl(5010, 7010, reads=("b1", "b2", "s"), lengths=(6100, 6200, 7000))
+    o = _cl(9000, 9500, reads=("o1",))
+    u = _cl(100, 400, reads=("u1",))
+    got = merge_per_copy([(a, cp), (o, other), (u, None), (b, cp)])
+    assert got == [
+        (_cl(5010, 7010, reads=("a1", "b1", "b2", "s"), lengths=(6000, 6100, 6200, 7000)), cp),
+        (o, other),
+        (u, None),
+    ]  # fmt: skip
 
 
-def test_best_per_copy_keeps_most_alt_reads():
-    a, b = _row("c1", 5000, 7000, 4), _row("c1", 5010, 7010, 9)
-    other = _row("c2", 9000, 9500, 3, cstart=9000, cend=9500)
-    assert best_per_copy([a, other, b]) == [other, b]
+def test_merge_per_copy_tie_larger_reciprocal_overlap_then_start():
+    # Copy [5000, 7000). a [4900, 7000): min(2000/2100, 1) = 0.952; b
+    # [5000, 7000): 1.0 -> b's span. c [5050, 7000) and d [5000, 6950) tie
+    # at 0.975 -> smaller start (d).
+    cp = _copy("c1", 5000, 7000)
+    a, b = _cl(4900, 7000, reads=("a",)), _cl(5000, 7000, reads=("b",))
+    ((m, _),) = merge_per_copy([(a, cp), (b, cp)])
+    assert (m.start, m.end, m.read_ids) == (5000, 7000, ("a", "b"))
+    c, d = _cl(5050, 7000, reads=("c",)), _cl(5000, 6950, reads=("d",))
+    ((m, _),) = merge_per_copy([(c, cp), (d, cp)])
+    assert (m.start, m.end) == (5000, 6950)
 
 
-def test_best_per_copy_tie_larger_reciprocal_overlap():
-    # Copy [5000, 7000). a [5000, 7000): overlap 1.0. b [4900, 7000):
-    # overlap 2000, min(2000/2100, 2000/2000) = 0.952.
-    a, b = _row("c1", 4900, 7000, 5), _row("c1", 5000, 7000, 5)
-    assert best_per_copy([a, b]) == [b]
-
-
-def test_best_per_copy_tie_smaller_del_start():
-    # Same alt and overlap (both 1950/2000 = 0.975): smaller del_start wins.
-    a, b = _row("c1", 5050, 7000, 5), _row("c1", 5000, 6950, 5)
-    assert best_per_copy([a, b]) == [b]
-
-
-def test_best_per_copy_leaves_unannotated_rows():
-    u1, u2 = _row(".", 100, 400, 3), _row(".", 100, 400, 2)
-    c = _row("c1", 5000, 7000, 5)
-    assert best_per_copy([u1, c, u2]) == [u1, c, u2]
+def test_merge_per_copy_one_cluster_two_nested_copies_two_rows():
+    c = _cl(1000, 2050, reads=("r",))
+    a, b = _copy("a", 1000, 2000), _copy("b", 1000, 2050)
+    assert merge_per_copy([(c, b), (c, a)]) == [(c, b), (c, a)]

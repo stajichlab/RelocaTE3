@@ -137,6 +137,21 @@ def test_lr_absence_writes_rows_with_sidecar_defaults(tmp_path: Path) -> None:
     assert (row["records_in"], row["records_out"]) == ("12", "2")
 
 
+def test_lr_absence_merges_clusters_of_one_copy(tmp_path: Path) -> None:
+    # Six reads delete [5000, 7000) and six [5200, 7000): starts 200 apart
+    # (> the hifi window 50), so two clusters; both match copy c1 [5000,
+    # 7000) (overlap 1.0 and 0.9). One row: alt 12, span of the larger
+    # cluster (tie on reads -> larger overlap -> [5000, 7000)).
+    bam = _write_bam(tmp_path / "s.lr.bam", [(5000, 7000), (5200, 7000)])
+    bed = _bed(tmp_path / "copies.bed", ["Chr3\t5000\t7000\tGypsy1\t0\t+"])
+    _sidecar(bam)
+    assert main(_args(tmp_path, bam, bed)) == 0
+    _, rows = _rows(tmp_path)
+    assert [(r.copy_id, r.del_start, r.del_end, r.alt_reads, r.alt_reads_raw,
+             r.n_cigar) for r in rows] == [
+        ("Chr3:5001-7000:Gypsy1", 5000, 7000, 12, 12, 12)]  # fmt: skip
+
+
 def test_lr_absence_family_filter(tmp_path: Path) -> None:
     # Only Gypsy1 is kept; the Copia1 deletion matches an annotated copy of
     # another family, so it is dropped, not reported as unannotated.

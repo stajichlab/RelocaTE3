@@ -81,8 +81,8 @@ from typing import TypeVar
 import pysam
 
 from RelocaTE3.longread.absence import (
-    MAX_DEL, MIN_DEL, MIN_OVERLAP, best_per_copy, cluster_deletions,
-    collect_deletions, genotype_absences, match_copies,
+    MAX_DEL, MIN_DEL, MIN_OVERLAP, cluster_deletions, collect_deletions,
+    genotype_absences, match_copies, merge_per_copy,
 )  # fmt: skip
 from RelocaTE3.longread.align import align_reads, check_alignment_input, find_index
 from RelocaTE3.longread.annotate import TE_MINIMAP2_ARGS, annotate_signatures
@@ -856,13 +856,13 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
         if families is not None:
             matches = [(cl, cp) for cl, cp in matches
                        if cp is None or cp.family in families]  # fmt: skip
+        matches = merge_per_copy(matches)
         rows = genotype_absences(
             matches, bam, reference_fasta=args.genome, flank=args.flank,
             min_mapq=args.min_mapq, min_del=args.min_del,
             error_rate=args.error_rate, somatic_af=args.somatic_af,
             min_depth=args.min_depth, stats=gt_stats,
         )  # fmt: skip
-        rows = best_per_copy(rows)
         counts.records_out = write_ref_absences(
             out, rows, read_type=read_type, reference_id=reference_id,
             annotation=annotation.name, annotation_sha256=sha,

@@ -20,7 +20,9 @@ Copy ids:
   RM ``ID`` column, and that column is shared by the fragments of one
   joined element, so it would not be unique per row anyway.
 * GFF3: the ``ID=`` attribute, else ``<chrom>:<start>-<end>:<name>``
-  (1-based inclusive, as in the file).
+  (1-based inclusive, as in the file). GFF3 allows one ``ID`` on several
+  lines (the parts of a discontinuous feature); such a file is refused as
+  a duplicate copy id rather than joined or split into copies.
 * BED: always ``<chrom>:<start0 + 1>-<end>:<name>``; the name column is a
   TE name, which repeats across copies, so it is never used alone.
 
