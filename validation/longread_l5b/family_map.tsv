@@ -1,0 +1,11 @@
+# RepeatMasker name (GFF3 Target id) -> TE library family, for the L5b gate's
+# lr-place --ref-te-annotation on the Chr3 fixture annotation
+# (tests/data/longread_absence/config/annotation.gff3). Names not listed keep
+# their first word, e.g. Gaijin. These are the library-family copies counted in
+# plans/2026-12-01-long-read-l5b-design.md (43 Gaijin, 16 RIRE2, 4 Truncator,
+# 4 Bajie, 1 RIRE3).
+TRUNCATOR2_OS	Truncator
+RIRE3_LTR	RIRE3
+RIRE2_LTR	RIRE2
+RIRE2_I-int	RIRE2
+BAJIE_LTR	Bajie
