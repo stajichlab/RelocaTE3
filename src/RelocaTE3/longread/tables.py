@@ -30,8 +30,8 @@ right's), ``insert_length`` (length of the TE span in the consensus, 0
 without one; for a split part its own span; 0 for clip-only and
 ``unplaced`` sites), ``families`` and ``split_from`` (the call a
 composite insert was split from). The ``filter`` column is the call's
-filters plus ``DUPLICATE`` from lr-place, so parts of one split call may
-carry different filters.
+filters plus ``DUPLICATE`` and ``REF_TE_BOUNDARY`` from lr-place, so parts
+of one split call may carry different filters.
 
 Writes go to ``<path>.partial`` and are renamed on success; on any error the
 partial file is removed. An existing ``<path>`` is never overwritten.
@@ -617,6 +617,7 @@ def write_sites(
     read_type: ReadType,
     reference_id: str,
     consensus_engine: str,
+    extra_meta: Mapping[str, str] | None = None,
 ) -> int:
     """Write sites to a new ``lr-sites`` v1 TSV.gz file.
 
@@ -633,6 +634,9 @@ def write_sites(
         read_type: Read technology, recorded in the schema line.
         reference_id: Reference identifier, recorded in the schema line.
         consensus_engine: Consensus tool used, recorded in the schema line.
+        extra_meta: Further ``key=value`` pairs for the schema line (e.g.
+            ``ref_te_annotation`` and ``ref_te_annotation_sha256`` from
+            ``lr-place --ref-te-annotation``); optional when reading.
 
     Returns:
         Number of rows written.
@@ -641,11 +645,16 @@ def write_sites(
         FileExistsError: If ``path`` already exists.
         ValueError: If a field is None or contains a tab or newline, a list
             item is empty or contains a comma, a family or ``split_from`` is
-            ``.``, or ``consensus_engine`` is empty or has a tab or newline.
+            ``.``, ``consensus_engine`` is empty or has a tab or newline, or
+            an ``extra_meta`` key is reserved or bad.
     """
+    meta = {"consensus_engine": consensus_engine}
+    for key, value in (extra_meta or {}).items():
+        if key in meta:
+            raise ValueError(f"metadata key {key!r} is reserved")
+        meta[key] = value
     return _write_table(path, SITE_SCHEMA, SITE_COLUMNS, sites, _site_fields,
-                        read_type, reference_id,
-                        {"consensus_engine": consensus_engine})  # fmt: skip
+                        read_type, reference_id, meta)  # fmt: skip
 
 
 def read_sites(

@@ -24,7 +24,11 @@ Each stage reads the previous stage's file and writes one file into
   one). The three tables must share read type and reference id; both
   outputs and their ``.partial`` files are checked for before any work.
   The FASTA is written first and the table last (it marks completion); a
-  failed table write removes the FASTA.
+  failed table write removes the FASTA. With ``--ref-te-annotation``,
+  clip-only and one-sided sites within the merge window of a same-family
+  annotated copy boundary get the filter ``ref_te_boundary`` (place.py
+  rule 19), and the annotation's name and sha256 go into the sites
+  metadata (``ref_te_annotation``, ``ref_te_annotation_sha256``).
 - ``lr-genotype``: sites + clusters + signatures + BAM/CRAM ->
   ``<sample>.genotypes.tsv.gz`` (alt and ref reads, allele fraction with a
   Wilson interval, genotype class; the sites' consensus engine in the
@@ -102,9 +106,12 @@ from RelocaTE3.longread.genotype import (
     genotype_sites,
 )  # fmt: skip
 from RelocaTE3.longread.model import (
-    ABSENCE_GENOTYPES, GENOTYPES, NO_COPY, Reference, ReadType, TeHit,
+    ABSENCE_GENOTYPES, GENOTYPES, NO_COPY, FilterReason, Reference, ReadType,
+    TeHit,
 )  # fmt: skip
-from RelocaTE3.longread.place import place_calls, write_insert_fasta
+from RelocaTE3.longread.place import (
+    flag_ref_te_boundary, place_calls, write_insert_fasta,
+)  # fmt: skip
 from RelocaTE3.longread.placements import iter_placements
 from RelocaTE3.longread.reference import LinearFastaReferenceSpace
 from RelocaTE3.longread.refte import (
@@ -512,6 +519,39 @@ def cmd_lr_call(args: argparse.Namespace) -> int:
 # --- lr-place ---------------------------------------------------------------
 
 
+def _check_ref_te_options(args: argparse.Namespace) -> None:
+    """Refuse annotation options given without ``--ref-te-annotation``."""
+    if args.ref_te_annotation is not None:
+        return
+    given = [opt for opt, value in (
+        ("--ref-te-annotation-format", args.ref_te_annotation_format),
+        ("--family-map", args.family_map),
+        ("--include-non-te", args.include_non_te or None),
+    ) if value is not None]  # fmt: skip
+    if given:
+        raise ValueError(f"{', '.join(given)} need --ref-te-annotation")
+
+
+def _read_ref_te(annotation: Path, args: argparse.Namespace,
+                 ) -> tuple[list, dict[str, str]]:  # fmt: skip
+    """Read the reference TE copies; return them and the sites metadata."""
+    family_map = None
+    if args.family_map is not None:
+        family_map = read_family_map(
+            _require_file(Path(args.family_map), "family map"))  # fmt: skip
+    ann_stats: dict[str, int] = {}
+    copies = read_annotation(annotation, fmt=args.ref_te_annotation_format,
+                             family_map=family_map,
+                             include_non_te=args.include_non_te,
+                             stats=ann_stats)  # fmt: skip
+    sha = annotation_sha256(annotation)
+    log.info("%d annotated copies in %s (sha256 %s)", len(copies), annotation,
+             sha)  # fmt: skip
+    _log_non_te(ann_stats["non_te_skipped"], args.include_non_te)
+    return copies, {"ref_te_annotation": annotation.name,
+                    "ref_te_annotation_sha256": sha}  # fmt: skip
+
+
 def cmd_lr_place(args: argparse.Namespace) -> int:
     """Place calls at exact breakpoints with TSDs; write sites and TE FASTA."""
     outdir = Path(args.outdir)
@@ -520,13 +560,21 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
     fasta = outdir / f"{args.sample}.te_insertions.fa"
     stats: dict[str, int] = {}
     with stage_timer(outdir, "lr-place", args.sample) as counts:
+        _check_ref_te_options(args)
         call_path = _require_file(Path(args.calls), "calls file")
         clu_path = _require_file(Path(args.clusters), "clusters file")
         sig_path = _require_file(Path(args.signatures), "signatures file")
         genome = _require_file(Path(args.genome), "genome FASTA")
         library = _require_file(Path(args.te_library), "TE library FASTA")
+        annotation = None
+        if args.ref_te_annotation is not None:
+            annotation = _require_file(Path(args.ref_te_annotation),
+                                       "reference TE annotation")  # fmt: skip
         _refuse_existing(out, fasta, Path(f"{out}.partial"),
                          Path(f"{fasta}.partial"))  # fmt: skip
+        copies, ref_meta = None, {}
+        if annotation is not None:
+            copies, ref_meta = _read_ref_te(annotation, args)
         call_meta, calls = read_calls(call_path)
         clu_meta, clusters = read_clusters(clu_path)
         sig_meta, signatures = read_signatures(sig_path)
@@ -548,12 +596,19 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
             engine=engine, threads=args.threads, workdir=outdir,
             merge_window=window, stats=stats,
         )  # fmt: skip
+        if copies is not None:
+            sites = flag_ref_te_boundary(sites, copies, window)
+            n_flag = sum(FilterReason.REF_TE_BOUNDARY in s.call.filters for s in sites)
+            log.info("ref_te_boundary: %d of %d sites flagged (%d annotated "
+                     "copies, window %d bp)", n_flag, len(sites), len(copies),
+                     window)  # fmt: skip
         # The FASTA first, the table last: the table marks completion.
         n_fasta = write_insert_fasta(fasta, sites)
         try:
             counts.records_out = write_sites(
                 out, sites, read_type=read_type,
                 reference_id=call_meta["reference_id"], consensus_engine=engine,
+                extra_meta=ref_meta,
             )  # fmt: skip
         except BaseException:
             fasta.unlink(missing_ok=True)
@@ -1049,6 +1104,21 @@ def _menu_lr_place(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                         help="Threads for minimap2 and consensus worker "
                         "processes; peak memory scales with --threads (each "
                         "spoa/abPOA worker holds its own matrices)")  # fmt: skip
+    parser.add_argument("--ref-te-annotation", default=None, metavar="PATH",
+                        help="Reference TE annotation (RepeatMasker .out, "
+                        "RepeatMasker GFF3 or BED, plain or gzipped): "
+                        "clip-only and one-sided sites within the merge "
+                        "window of a same-family copy start or end get the "
+                        "filter ref_te_boundary")  # fmt: skip
+    parser.add_argument("--ref-te-annotation-format", choices=FORMATS,
+                        default=None,
+                        help="Annotation format (default: from the extension "
+                        ".out, .gff/.gff3, .bed, optionally + .gz)")  # fmt: skip
+    parser.add_argument("--family-map", default=None, metavar="TSV",
+                        help="Two-column TSV of repeat name -> family for the "
+                        "annotation; names it lacks use the first word of "
+                        "the name")  # fmt: skip
+    _add_include_non_te(parser)
     parser.set_defaults(func=cmd_lr_place)
     return parser
 

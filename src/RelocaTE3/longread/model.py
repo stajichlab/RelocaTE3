@@ -250,6 +250,8 @@ class FilterReason(str, Enum):
     LOW_SUPPORT = "low_support"
     LOW_TE_FRACTION = "low_te_fraction"
     DUPLICATE = "duplicate"  # set at placement (lr-sites), never by lr-call
+    # Set by lr-place --ref-te-annotation (after DUPLICATE), never by lr-call.
+    REF_TE_BOUNDARY = "ref_te_boundary"
 
     def __str__(self) -> str:
         """Return the value, so text output is the same on every Python."""

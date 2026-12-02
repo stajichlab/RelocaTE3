@@ -4,6 +4,7 @@ sites and genotypes."""
 from __future__ import annotations
 
 import gzip
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -352,6 +353,33 @@ def test_site_file_layout(tmp_path):
     assert [r["placement"] for r in rows] == [
         "consensus", "unplaced", "single_read", "one_sided"]  # fmt: skip
     assert rows[0]["position"] == "100" and rows[0]["breakpoint"] == "103"
+
+
+def test_sites_extra_metadata_round_trip(tmp_path):
+    path = tmp_path / "sites.tsv.gz"
+    write_sites(path, _sites(), read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="spoa",
+                extra_meta={"ref_te_annotation": "copies.bed",
+                            "ref_te_annotation_sha256": "ab" * 32})  # fmt: skip
+    meta, rows = read_sites(path)
+    assert meta["ref_te_annotation"] == "copies.bed"
+    assert meta["ref_te_annotation_sha256"] == "ab" * 32
+    assert meta["consensus_engine"] == "spoa"
+    assert len(list(rows)) == 4
+
+
+def test_ref_te_boundary_filter_round_trip(tmp_path):
+    site = _sites()[0]
+    site = replace(site, call=replace(site.call, filters=(
+        FilterReason.DUPLICATE, FilterReason.REF_TE_BOUNDARY)))  # fmt: skip
+    path = tmp_path / "sites.tsv.gz"
+    write_sites(path, [site], read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="spoa")  # fmt: skip
+    with gzip.open(path, "rt") as fh:
+        row = dict(zip(SITE_COLUMNS, fh.read().split("\n")[2].split("\t")))
+    assert row["filter"] == "duplicate,ref_te_boundary"
+    _, rows = read_sites(path)
+    assert next(rows).call.filters == site.call.filters
 
 
 def test_read_sites_requires_consensus_engine(tmp_path):

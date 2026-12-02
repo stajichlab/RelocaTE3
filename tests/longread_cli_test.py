@@ -20,6 +20,7 @@ from RelocaTE3.longread.model import (
     NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Locus, Placement,
     ReadType, Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
+from RelocaTE3.longread.refte import annotation_sha256
 from RelocaTE3.longread.tables import (
     read_calls, read_clusters, read_genotypes, read_signatures, read_sites,
     read_te_hits, write_calls, write_clusters, write_signatures, write_sites,
@@ -832,6 +833,123 @@ def test_lr_place_missing_input_is_an_error(tmp_path: Path, which: int) -> None:
     out = tmp_path / "o"
     assert main(["lr-place", "--sample", "S", "-o", str(out), *args]) == 1
     assert _timing(out)[0]["status"] == "FileNotFoundError"
+
+
+# --- lr-place --ref-te-annotation ------------------------------------------------
+# _place_tables gives one clip-only (unplaced) synTE site at chr1:20000; the
+# hifi merge window is 50 bp.
+
+
+def _ref_bed(tmp_path: Path, *rows: str) -> Path:
+    bed = tmp_path / "copies.bed"
+    bed.write_text("".join(r + "\n" for r in rows))
+    return bed
+
+
+def _place_with_bed(tmp_path: Path, bed: Path, *extra: str) -> tuple[dict, list]:
+    out = tmp_path / "o"
+    assert main(["lr-place", "--sample", "S", "-o", str(out),
+                 *_place_tables(tmp_path), "--ref-te-annotation", str(bed),
+                 *extra]) == 0  # fmt: skip
+    meta, sites = read_sites(out / "S.sites.tsv.gz")
+    return meta, list(sites)
+
+
+def test_lr_place_ref_te_annotation_flags_clip_only_site(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # synTE copy [19900, 19970): its end is 30 bp before the site (<= 50).
+    caplog.set_level("INFO")
+    bed = _ref_bed(tmp_path, "chr1\t19900\t19970\tsynTE\t0\t+")
+    meta, sites = _place_with_bed(tmp_path, bed)
+    assert [s.call.filters for s in sites] == [(FilterReason.REF_TE_BOUNDARY,)]
+    assert meta["ref_te_annotation"] == "copies.bed"
+    assert meta["ref_te_annotation_sha256"] == annotation_sha256(bed)
+    assert "ref_te_boundary: 1 of 1 sites flagged (1 annotated copies" in caplog.text
+    assert "sites by placement: unplaced filtered 1" in caplog.text
+
+
+@pytest.mark.parametrize("row", [
+    "chr1\t19900\t19940\tsynTE\t0\t+",   # end 60 bp away (> 50)
+    "chr1\t19900\t19970\tOther\t0\t+",   # other family
+    "chr2\t19900\t19970\tsynTE\t0\t+",   # other sequence
+])  # fmt: skip
+def test_lr_place_ref_te_annotation_leaves_far_or_other_copies(
+    tmp_path: Path, row: str
+) -> None:
+    meta, sites = _place_with_bed(tmp_path, _ref_bed(tmp_path, row))
+    assert [s.call.filters for s in sites] == [()]
+    assert meta["ref_te_annotation"] == "copies.bed"
+
+
+def test_lr_place_ref_te_window_follows_merge_window(tmp_path: Path) -> None:
+    bed = _ref_bed(tmp_path, "chr1\t19900\t19940\tsynTE\t0\t+")  # 60 bp
+    _, sites = _place_with_bed(tmp_path, bed, "--merge-window", "60")
+    assert [s.call.filters for s in sites] == [(FilterReason.REF_TE_BOUNDARY,)]
+
+
+def test_lr_place_ref_te_family_map_and_format(tmp_path: Path) -> None:
+    # The copy is named "X"; the map makes it synTE. A .txt needs the format.
+    ann = tmp_path / "copies.txt"
+    ann.write_text("chr1\t19900\t19970\tX\t0\t+\n")
+    fmap = tmp_path / "map.tsv"
+    fmap.write_text("X\tsynTE\n")
+    _, sites = _place_with_bed(tmp_path, ann, "--ref-te-annotation-format", "bed",
+                               "--family-map", str(fmap))  # fmt: skip
+    assert [s.call.filters for s in sites] == [(FilterReason.REF_TE_BOUNDARY,)]
+
+
+@pytest.mark.parametrize(("extra", "filters"), [
+    ([], ()),                                          # Satellite copy skipped
+    (["--include-non-te"], (FilterReason.REF_TE_BOUNDARY,)),
+])  # fmt: skip
+def test_lr_place_ref_te_non_te_class_needs_include_flag(
+    tmp_path: Path, extra: list[str], filters: tuple
+) -> None:
+    gff = tmp_path / "copies.gff3"
+    gff.write_text("chr1\tRM\tr\t19901\t19970\t.\t+\t.\t"
+                   "ID=c1;Name=synTE;Class=Satellite\n")  # fmt: skip
+    _, sites = _place_with_bed(tmp_path, gff, *extra)
+    assert [s.call.filters for s in sites] == [filters]
+
+
+def test_lr_place_without_annotation_has_no_ref_te_metadata(tmp_path: Path) -> None:
+    out = tmp_path / "o"
+    assert main(["lr-place", "--sample", "S", "-o", str(out),
+                 *_place_tables(tmp_path)]) == 0  # fmt: skip
+    meta, _ = read_sites(out / "S.sites.tsv.gz")
+    assert "ref_te_annotation" not in meta
+    assert "ref_te_annotation_sha256" not in meta
+
+
+@pytest.mark.parametrize("extra", [["--ref-te-annotation-format", "bed"],
+                                   ["--family-map", "m.tsv"],
+                                   ["--include-non-te"]])  # fmt: skip
+def test_lr_place_ref_te_options_need_annotation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, extra: list[str]
+) -> None:
+    out = tmp_path / "o"
+    assert main(["lr-place", "--sample", "S", "-o", str(out),
+                 *_place_tables(tmp_path), *extra]) == 1  # fmt: skip
+    assert "--ref-te-annotation" in caplog.text
+    assert not (out / "S.sites.tsv.gz").exists()
+
+
+def test_lr_place_missing_ref_te_annotation_fails_before_work(tmp_path: Path) -> None:
+    out = tmp_path / "o"
+    assert main(["lr-place", "--sample", "S", "-o", str(out),
+                 *_place_tables(tmp_path), "--ref-te-annotation",
+                 str(tmp_path / "nope.bed")]) == 1  # fmt: skip
+    assert _timing(out)[0]["status"] == "FileNotFoundError"
+    assert not (out / "S.te_insertions.fa").exists()
+
+
+def test_lr_place_help_lists_ref_te_options(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["lr-place", "--help"]) == 0
+    out = capsys.readouterr().out
+    for opt in ("--ref-te-annotation", "--ref-te-annotation-format",
+                "--family-map", "--include-non-te"):  # fmt: skip
+        assert opt in out
 
 
 # --- lr-genotype on hand-written tables ------------------------------------------

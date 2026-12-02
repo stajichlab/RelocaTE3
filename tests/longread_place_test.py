@@ -26,10 +26,11 @@ from RelocaTE3.longread.place import (
     CLIP_TAKE, FLANK, GAP_HAMMING_MIN, JUNCTION_INSERT, MAX_READS, MAX_TSD, MIN_CLIP,
     MIN_GAP, WINDOW,
     JunctionHit, Part, TePiece, breakpoint_and_tsd, clip_junction_end, clip_piece,
-    clip_segments, clip_side_family, clip_te_hits, consensuses, dedup_sites, families_in_order, insert_hits,
+    clip_segments, clip_side_family, clip_te_hits, consensuses, dedup_sites, families_in_order, flag_ref_te_boundary, insert_hits,
     junction_pieces, locate_gap, pick_junction, place_calls, spanning_segments,
     split_composite, te_pieces, te_span, write_insert_fasta,
 )  # fmt: skip
+from RelocaTE3.longread.refte import RefCopy
 from RelocaTE3.longread.signatures import SignatureParams
 
 BASES = "ACGT"
@@ -1054,6 +1055,107 @@ def test_dedup_split_sibling_survives_when_its_part_loses() -> None:
 def test_dedup_rejects_negative_window() -> None:
     with pytest.raises(ValueError, match="merge_window"):
         dedup_sites([], -1)
+
+
+# --- ref_te_boundary (rule 19) ---------------------------------------------------
+
+# One Gypsy1 copy on Chr3 at [1000, 2000) (0-based, end exclusive): its
+# boundaries are 1000 and 2000. Window 50 (inclusive).
+COPY = RefCopy("c1", "Chr3", 1000, 2000, "Gypsy1", "Gypsy1", "+")
+
+
+def _bsite(sid: str, bp: int, *, tier: CallTier = CallTier.CLIP_ONLY,
+           placement: Placement = Placement.CONSENSUS, family: str = "Gypsy1",
+           families: tuple | None = None, filters: tuple = (),
+           seq: str = "Chr3") -> Site:  # fmt: skip
+    site = _dsite(sid, bp, family=family, placement=placement, seq=seq,
+                  filters=filters, families=families)  # fmt: skip
+    return replace(site, call=replace(site.call, tier=tier))
+
+
+def _flagged(sites: list[Site]) -> list[str]:
+    return [s.site_id for s in sites
+            if FilterReason.REF_TE_BOUNDARY in s.call.filters]  # fmt: skip
+
+
+def test_ref_te_boundary_clip_only_near_copy_end_is_flagged() -> None:
+    # 2030 is 30 bp right of the copy end 2000 (<= 50).
+    out = flag_ref_te_boundary([_bsite("a", 2030)], [COPY], 50)
+    assert out[0].call.filters == (FilterReason.REF_TE_BOUNDARY,)
+    assert out[0].call.call_id == "call_a"  # only filters change
+
+
+def test_ref_te_boundary_near_copy_start_and_inside_is_flagged() -> None:
+    # 970 is 30 bp before the start 1000; 1040 is 40 bp inside it.
+    sites = [_bsite("a", 970), _bsite("b", 1040)]
+    assert _flagged(flag_ref_te_boundary(sites, [COPY], 50)) == ["a", "b"]
+
+
+def test_ref_te_boundary_spanning_site_never_flagged() -> None:
+    site = _bsite("a", 2030, tier=CallTier.SPANNING)
+    assert flag_ref_te_boundary([site], [COPY], 50) == [site]
+
+
+def test_ref_te_boundary_other_family_not_flagged() -> None:
+    site = _bsite("a", 2030, family="Copia1")
+    assert flag_ref_te_boundary([site], [COPY], 50) == [site]
+
+
+def test_ref_te_boundary_family_is_first_of_families() -> None:
+    # The call family is Copia1, but the site's first family is Gypsy1.
+    site = _bsite("a", 2030, family="Copia1", families=("Gypsy1", "Copia1"))
+    assert _flagged(flag_ref_te_boundary([site], [COPY], 50)) == ["a"]
+    # No families: the call family decides.
+    other = _bsite("b", 2030, families=())
+    assert _flagged(flag_ref_te_boundary([other], [COPY], 50)) == ["b"]
+
+
+def test_ref_te_boundary_window_is_inclusive() -> None:
+    # 2050 is 50 bp from 2000 (flagged); 2060 is 60 (not); 940 is 60 bp
+    # before 1000 (not); 1060 is 60 bp from 1000 and 940 from 2000 (not).
+    sites = [_bsite("a", 2050), _bsite("b", 2060), _bsite("c", 940),
+             _bsite("d", 1060)]  # fmt: skip
+    assert _flagged(flag_ref_te_boundary(sites, [COPY], 50)) == ["a"]
+
+
+def test_ref_te_boundary_one_sided_spanning_tier_is_flagged() -> None:
+    # The rule is ONE_SIDED placement OR clip-only tier (lr-place makes
+    # ONE_SIDED sites only from clip-only calls).
+    site = _bsite("a", 1010, tier=CallTier.SPANNING, placement=Placement.ONE_SIDED)
+    assert _flagged(flag_ref_te_boundary([site], [COPY], 50)) == ["a"]
+
+
+def test_ref_te_boundary_other_sequence_not_flagged() -> None:
+    site = _bsite("a", 2030, seq="Chr1")
+    assert flag_ref_te_boundary([site], [COPY], 50) == [site]
+
+
+def test_ref_te_boundary_appends_after_duplicate() -> None:
+    site = _bsite("a", 2030, filters=(FilterReason.LOW_SUPPORT,
+                                      FilterReason.DUPLICATE))  # fmt: skip
+    (out,) = flag_ref_te_boundary([site], [COPY], 50)
+    assert ",".join(map(str, out.call.filters)) == (
+        "low_support,duplicate,ref_te_boundary")  # fmt: skip
+
+
+def test_ref_te_boundary_many_copies_and_order_kept() -> None:
+    # Copies of two families on two sequences, given unsorted; sites keep
+    # their order. b (Chr1, 5020) is 20 bp from the Gypsy1 copy end 5000.
+    copies = [RefCopy("c3", "Chr1", 4000, 5000, "Gypsy1", "Gypsy1", "+"),
+              RefCopy("c2", "Chr3", 3000, 3500, "Copia1", "Copia1", "-"),
+              COPY]  # fmt: skip
+    sites = [_bsite("a", 3480), _bsite("b", 5020, seq="Chr1"),
+             _bsite("c", 3480, family="Copia1"), _bsite("d", 999)]  # fmt: skip
+    out = flag_ref_te_boundary(sites, copies, 50)
+    assert [s.site_id for s in out] == ["a", "b", "c", "d"]
+    # a: Gypsy1 at 3480, nearest Gypsy1 boundary 2000 -> not; c: Copia1 3480
+    # is 20 bp from 3500 -> flagged; d: 1 bp from 1000 -> flagged.
+    assert _flagged(out) == ["b", "c", "d"]
+
+
+def test_ref_te_boundary_rejects_negative_window() -> None:
+    with pytest.raises(ValueError, match="window"):
+        flag_ref_te_boundary([], [], -1)
 
 
 # --- composite inserts (real minimap2) -------------------------------------------

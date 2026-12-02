@@ -121,7 +121,8 @@ all_nonref_insert order and tier GFF
     boundary filter needs one; it comes with L5b).
 
 Only PASS sites are exported (``call.passed``; lr-place adds
-``DUPLICATE`` to the call filters).
+``DUPLICATE``, and with ``--ref-te-annotation`` ``REF_TE_BOUNDARY``, to the
+call filters).
 """
 
 from __future__ import annotations
