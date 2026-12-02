@@ -59,9 +59,12 @@ mkdir -p logs && sbatch validation/longread_l5b/run_gate.slurm
 The job requests partition `epyc`, 8 CPUs, 48 GB and 4 h, as the L4 and L5
 gates: the abPOA consensus engine needs AVX2 and dies with SIGILL on the
 cluster's Opteron nodes. With `CONSENSUS_ENGINE=auto` (the default)
-`lr-place` falls back to spoa when abPOA cannot load. The L5 gate took about
-4-5 min from scratch with 7 GB peak memory; this gate runs more read sets,
-so expect somewhat longer.
+`lr-place` falls back to spoa when abPOA cannot load. Measured
+(`sacct -j <job> -o JobID,Elapsed,MaxRSS`, batch step): from scratch 5 min
+34 s, peak RSS 6.2 GB (job 32648227, MaxRSS 6170708K); the rerun after the
+`ref_te_boundary` change, reusing every unchanged stage's output, 1 min
+08 s, 5.9 GB (job 32649307, 5869732K). Results:
+`docs/2026-12-02-long-read-l5b.md`.
 
 Overridable environment variables:
 

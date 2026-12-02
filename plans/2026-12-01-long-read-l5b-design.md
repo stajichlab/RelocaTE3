@@ -1,5 +1,7 @@
 # Long-read L5b: reference-TE absence and the reference-boundary filter (design)
 
+> **Implemented 2026-12-02.** Gate PASS (job 32649307, commit 3dfd9cc). Final details that differ from this text are listed in docs/2026-12-02-long-read-l5b.md ("Where the plan and the code differ").
+
 **Date:** 2026-12-01 (America/Los_Angeles)
 **Status:** approved by the maintainer 2026-12-01; implementation plan next.
 **Parent:** `plans/2026-11-09-long-read-algorithm-proposal.md` step 7

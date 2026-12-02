@@ -1,5 +1,7 @@
 # Long-read L5b: reference-TE absence and the reference-boundary filter — implementation plan
 
+> **Implemented 2026-12-02.** Gate PASS (job 32649307, commit 3dfd9cc). Final details that differ from this text are listed in docs/2026-12-02-long-read-l5b.md ("Where the plan and the code differ").
+
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task.
 
 **Goal:** Add `lr-absence` (annotated reference TE copies missing from the
