@@ -116,7 +116,9 @@ TE pieces is a reference copy):
     ``consensus_length`` the full consensus and ``split_from`` the call
     id; the call is counted once as ``composite_split``. No found gap: one
     site by rules 6 and 10 (a nested insert when its families differ).
-14. Duplicates (:func:`dedup_sites`, run last, after splitting): PASS
+14. Duplicates (:func:`dedup_sites`, run last, after splitting and after
+    rule 19 when copies are given, so a site flagged ``ref_te_boundary``
+    is no longer PASS and cannot win): PASS
     sites on the same ``(reference_id, sequence_id)`` with the same family
     (the first of ``families``, else the call family) are visited in
     ``(breakpoint, site_id)`` order; a site within ``merge_window`` bp
@@ -177,11 +179,14 @@ whole):
 
 Reference TE boundaries (``lr-place --ref-te-annotation``):
 
-19. :func:`flag_ref_te_boundary`, run by ``lr-place`` after
-    :func:`place_calls` (so after dedup, rule 14): a site whose placement
+19. :func:`flag_ref_te_boundary`, run by :func:`place_calls` when given
+    ``ref_copies`` (``lr-place --ref-te-annotation``) after the sites are
+    numbered and before dedup (rule 14), so a clip-only site at a copy
+    boundary never removes a nearby spanning site of the same insertion
+    as its duplicate: a site whose placement
     is ``ONE_SIDED`` or whose call tier is ``CLIP_ONLY`` gets
     ``FilterReason.REF_TE_BOUNDARY`` appended to its call's filters (once;
-    after ``DUPLICATE``) when its breakpoint lies within ``window`` bp
+    after any filter already there) when its breakpoint lies within ``window`` bp
     (inclusive) of the start or the end (0-based start, exclusive end) of
     an annotated reference copy on the same ``sequence_id`` whose family
     equals the site's family (the first of ``families``, else the call
@@ -1094,8 +1099,9 @@ def place_calls(
     workdir: Path,
     merge_window: int,
     stats: dict[str, int] | None = None,
+    ref_copies: Iterable[RefCopy] | None = None,
 ) -> list[Site]:
-    """Place every call at an exact breakpoint with its TSD (rules 7-18).
+    """Place every call at an exact breakpoint with its TSD (rules 7-19).
 
     Temporary files live in a hidden directory under ``workdir`` that is
     removed on success and on failure. minimap2 runs only when at least one
@@ -1123,10 +1129,14 @@ def place_calls(
             and 18), ``clip_family_mismatch`` (rule 18),
             ``composite_split`` (calls split, rule 13) and ``duplicate``
             (sites marked by rule 14).
+        ref_copies: Annotated reference TE copies; if given, sites at a
+            same-family copy boundary are flagged (rule 19, window
+            ``merge_window``) before dedup. None: no flag.
 
     Returns:
         One site per call (one per part for a split call), ordered by
-        rule 11, duplicates marked (rule 14).
+        rule 11, boundary sites flagged (rule 19) and duplicates marked
+        (rule 14).
 
     Raises:
         FileNotFoundError: If ``genome`` or ``te_library`` is not a file or
@@ -1282,6 +1292,8 @@ def place_calls(
         n = used.get(base, 0)
         used[base] = n + 1
         out.append(replace(site, site_id=base if n == 0 else f"{base}.{n}"))
+    if ref_copies is not None:
+        out = flag_ref_te_boundary(out, ref_copies, merge_window)
     out = dedup_sites(out, merge_window)
     counts["duplicate"] = sum(FilterReason.DUPLICATE in s.call.filters for s in out)
     if stats is not None:

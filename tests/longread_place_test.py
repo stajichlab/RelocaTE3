@@ -1158,6 +1158,36 @@ def test_ref_te_boundary_rejects_negative_window() -> None:
         flag_ref_te_boundary([], [], -1)
 
 
+def test_place_calls_flags_ref_te_boundary_before_dedup(world: dict) -> None:
+    # Neither call has segments, so both are UNPLACED at their call position
+    # and no minimap2 runs. The clip-only call (6 reads, at GP) is 20 bp from
+    # the spanning call (4 reads, at GP + 20); a synTE copy ends at GP - 10.
+    # Flagged first, the clip-only site is no longer PASS and cannot win
+    # dedup: the spanning site stays PASS. (Dedup first would drop the
+    # spanning site as a duplicate and then flag the clip-only one.)
+    clip = replace(_call("clip", ["k1"], GP, tier=CallTier.CLIP_ONLY),
+                   n_reads=6)  # fmt: skip
+    span = _call("span", ["k2"], GP + 20)
+    copy = RefCopy("rc1", "Chr3", GP - 500, GP - 10, "synTE", "synTE", "+")
+    clusters = [_cluster("k1", [], GP), _cluster("k2", [], GP + 20)]
+    sites = place_calls(
+        [clip, span], {c.cluster_id: c for c in clusters}, {}, world["gfa"],
+        world["lib"], engine="spoa", threads=1, workdir=world["dir"],
+        merge_window=MERGE, ref_copies=[copy],
+    )  # fmt: skip
+    assert [(s.call.call_id, s.call.filters) for s in sites] == [
+        ("clip", (FilterReason.REF_TE_BOUNDARY,)), ("span", ())]  # fmt: skip
+    # Without copies, dedup is unchanged: the clip-only site (more reads)
+    # wins and the spanning site is a duplicate.
+    sites = place_calls(
+        [clip, span], {c.cluster_id: c for c in clusters}, {}, world["gfa"],
+        world["lib"], engine="spoa", threads=1, workdir=world["dir"],
+        merge_window=MERGE,
+    )  # fmt: skip
+    assert [(s.call.call_id, s.call.filters) for s in sites] == [
+        ("clip", ()), ("span", (FilterReason.DUPLICATE,))]  # fmt: skip
+
+
 # --- composite inserts (real minimap2) -------------------------------------------
 
 

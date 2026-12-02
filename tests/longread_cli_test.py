@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pysam
@@ -880,6 +881,30 @@ def test_lr_place_ref_te_annotation_leaves_far_or_other_copies(
     meta, sites = _place_with_bed(tmp_path, _ref_bed(tmp_path, row))
     assert [s.call.filters for s in sites] == [()]
     assert meta["ref_te_annotation"] == "copies.bed"
+
+
+def test_lr_place_flags_ref_te_boundary_before_dedup(tmp_path: Path) -> None:
+    # A spanning call (1 read, unplaced: no segments) 20 bp right of the
+    # clip-only call with 3 reads; the synTE copy ends 30 bp before the
+    # clip-only site. The clip-only site is flagged before dedup, so it
+    # cannot beat the spanning site, which stays PASS.
+    args = _place_tables(tmp_path)
+    calls_path = Path(args[1])
+    calls_path.unlink()
+    clip = replace(_lr_call("ref:chr1:20000", 20_000, ("k2",)), n_reads=3)
+    span = replace(_lr_call("ref:chr1:20020", 20_020, ("k2",)),
+                   tier=CallTier.SPANNING)  # fmt: skip
+    write_calls(calls_path, [clip, span], read_type=ReadType.HIFI,
+                reference_id="ref")  # fmt: skip
+    bed = _ref_bed(tmp_path, "chr1\t19900\t19970\tsynTE\t0\t+")
+    out = tmp_path / "o"
+    assert main(["lr-place", "--sample", "S", "-o", str(out), *args,
+                 "--ref-te-annotation", str(bed)]) == 0  # fmt: skip
+    _, sites = read_sites(out / "S.sites.tsv.gz")
+    assert [(s.call.call_id, s.call.filters) for s in sites] == [
+        ("ref:chr1:20000", (FilterReason.REF_TE_BOUNDARY,)),
+        ("ref:chr1:20020", ()),
+    ]  # fmt: skip
 
 
 def test_lr_place_ref_te_window_follows_merge_window(tmp_path: Path) -> None:

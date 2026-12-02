@@ -27,7 +27,7 @@ Each stage reads the previous stage's file and writes one file into
   failed table write removes the FASTA. With ``--ref-te-annotation``,
   clip-only and one-sided sites within the merge window of a same-family
   annotated copy boundary get the filter ``ref_te_boundary`` (place.py
-  rule 19), and the annotation's name and sha256 go into the sites
+  rule 19, applied before dedup so a flagged site never wins it), and the annotation's name and sha256 go into the sites
   metadata (``ref_te_annotation``, ``ref_te_annotation_sha256``).
 - ``lr-genotype``: sites + clusters + signatures + BAM/CRAM ->
   ``<sample>.genotypes.tsv.gz`` (alt and ref reads, allele fraction with a
@@ -110,7 +110,7 @@ from RelocaTE3.longread.model import (
     TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
-    flag_ref_te_boundary, place_calls, write_insert_fasta,
+    place_calls, write_insert_fasta,
 )  # fmt: skip
 from RelocaTE3.longread.placements import iter_placements
 from RelocaTE3.longread.reference import LinearFastaReferenceSpace
@@ -594,10 +594,9 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
             _counted(calls, counts), {c.cluster_id: c for c in clusters},
             {s.signature_id: s for s in signatures}, genome, library,
             engine=engine, threads=args.threads, workdir=outdir,
-            merge_window=window, stats=stats,
+            merge_window=window, stats=stats, ref_copies=copies,
         )  # fmt: skip
         if copies is not None:
-            sites = flag_ref_te_boundary(sites, copies, window)
             n_flag = sum(FilterReason.REF_TE_BOUNDARY in s.call.filters for s in sites)
             log.info("ref_te_boundary: %d of %d sites flagged (%d annotated "
                      "copies, window %d bp)", n_flag, len(sites), len(copies),
