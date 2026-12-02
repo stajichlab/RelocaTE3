@@ -58,6 +58,8 @@ Separate from the eight insertion stages:
   and genotyped; unmatched deletions as ``unannotated_deletion`` rows).
   Read type and reference id come from the sidecar when present (options,
   if given, must agree), else from ``--read-type``/``--reference-id``.
+  Deletions over copies of non-TE RepeatMasker classes (Simple_repeat,
+  Satellite, RNA classes, ...) are dropped unless ``--include-non-te``.
 
 The table outputs keep their input's read type and reference id.
 
@@ -106,7 +108,7 @@ from RelocaTE3.longread.place import place_calls, write_insert_fasta
 from RelocaTE3.longread.placements import iter_placements
 from RelocaTE3.longread.reference import LinearFastaReferenceSpace
 from RelocaTE3.longread.refte import (
-    FORMATS, annotation_sha256, read_annotation, read_family_map,
+    FORMATS, annotation_sha256, is_non_te, read_annotation, read_family_map,
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams, collect_signatures
 from RelocaTE3.longread.tables import (
@@ -806,6 +808,12 @@ def _absence_origin(bam: Path, read_type: str | None,
     return rt, reference_id
 
 
+def _log_non_te(n: int, include: bool) -> None:
+    """Log how many annotated copies are of a non-TE RepeatMasker class."""
+    log.info("%d non-TE copies (Simple_repeat, Satellite, RNA classes ...) %s",
+             n, "kept (--include-non-te)" if include else "skipped")  # fmt: skip
+
+
 def cmd_lr_absence(args: argparse.Namespace) -> int:
     """Find annotated reference TE copies missing from the sample."""
     outdir = Path(args.outdir)
@@ -840,12 +848,17 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
                  args.somatic_af, args.min_depth,
                  ",".join(sorted(families)) if families else "all")  # fmt: skip
         # Every copy is matched, so a deletion over a copy of an unwanted
-        # family is dropped rather than reported as unannotated.
+        # family or a non-TE class is dropped rather than reported as
+        # unannotated.
         copies = read_annotation(annotation, fmt=args.annotation_format,
-                                 family_map=family_map)  # fmt: skip
+                                 family_map=family_map, include_non_te=True)  # fmt: skip
         sha = annotation_sha256(annotation)
         log.info("%d annotated copies in %s (sha256 %s)", len(copies),
                  annotation, sha)  # fmt: skip
+        non_te = {c.copy_id for c in copies if is_non_te(c.rm_class)}
+        _log_non_te(len(non_te), args.include_non_te)
+        if args.include_non_te:
+            non_te = set()
         evidence = collect_deletions(
             bam, reference_fasta=args.genome, min_mapq=args.min_mapq,
             min_del=args.min_del, max_del=args.max_del, stats=ev_stats,
@@ -853,9 +866,9 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
         counts.records_in = len(evidence)
         clusters = cluster_deletions(evidence, window)
         matches = match_copies(clusters, copies, min_overlap=args.min_overlap)
-        if families is not None:
-            matches = [(cl, cp) for cl, cp in matches
-                       if cp is None or cp.family in families]  # fmt: skip
+        matches = [(cl, cp) for cl, cp in matches
+                   if cp is None or (cp.copy_id not in non_te and (
+                       families is None or cp.family in families))]  # fmt: skip
         matches = merge_per_copy(matches)
         rows = genotype_absences(
             matches, bam, reference_fasta=args.genome, flank=args.flank,
@@ -902,6 +915,15 @@ def _add_reference_id(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--reference-id", default="ref",
                         help="Identifier of the reference, recorded on every "
                         "position")  # fmt: skip
+
+
+def _add_include_non_te(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--include-non-te", action="store_true",
+                        help="Keep annotated copies of non-TE RepeatMasker "
+                        "classes (Simple_repeat, Low_complexity, Satellite, "
+                        "rRNA, tRNA, snRNA, scRNA, srpRNA); skipped by "
+                        "default. BED copies have no class and are always "
+                        "kept")  # fmt: skip
 
 
 def _menu_lr_align(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -1101,6 +1123,7 @@ def _menu_lr_absence(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
                         help="Comma-separated families to report (default: "
                         "all); deletions over copies of other families are "
                         "dropped")  # fmt: skip
+    _add_include_non_te(parser)
     parser.add_argument("--genome", default=None,
                         help="Reference genome FASTA; needed only for a CRAM")  # fmt: skip
     parser.add_argument("--read-type", choices=READ_TYPES, default=None,

@@ -110,6 +110,7 @@ def test_lr_absence_help(capsys: pytest.CaptureFixture[str]) -> None:
         "--cluster-window",
         "--flank",
         "--somatic-af",
+        "--include-non-te",
     ):
         assert opt in out
 
@@ -171,6 +172,43 @@ def test_lr_absence_family_map(tmp_path: Path) -> None:
                       "--families", "COPIA")) == 0  # fmt: skip
     _, rows = _rows(tmp_path)
     assert [(r.name, r.family) for r in rows] == [("Copia1", "COPIA")]
+
+
+def _gff_satellite(tmp_path: Path) -> Path:
+    # Same copies as _inputs, as GFF3 (1-based): c1 Gypsy1 LTR/Gypsy, c2 a
+    # Satellite copy.
+    path = tmp_path / "copies.gff3"
+    path.write_text(
+        "##gff-version 3\n"
+        "Chr3\tRM\tr\t5001\t7000\t.\t+\t.\tID=c1;Name=Gypsy1;Class=LTR/Gypsy\n"
+        "Chr3\tRM\tr\t12001\t13000\t.\t-\t.\tID=c2;Name=CentO;Class=Satellite\n"
+    )
+    return path
+
+
+def test_lr_absence_skips_non_te_copies_by_default(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The deletion over the Satellite copy matches it and is dropped (as a
+    # --families miss is), not reported as an unannotated deletion.
+    bam, _ = _inputs(tmp_path)
+    _sidecar(bam)
+    gff = _gff_satellite(tmp_path)
+    caplog.set_level("INFO")
+    assert main(_args(tmp_path, bam, gff)) == 0
+    _, rows = _rows(tmp_path)
+    assert [(r.copy_id, r.genotype) for r in rows] == [("c1", "homozygous")]
+    assert "1 non-TE copies (Simple_repeat, Satellite, RNA classes ...)" in caplog.text
+
+
+def test_lr_absence_include_non_te(tmp_path: Path) -> None:
+    bam, _ = _inputs(tmp_path)
+    _sidecar(bam)
+    gff = _gff_satellite(tmp_path)
+    assert main(_args(tmp_path, bam, gff, "--include-non-te")) == 0
+    _, rows = _rows(tmp_path)
+    assert [(r.copy_id, r.genotype) for r in rows] == [
+        ("c1", "homozygous"), ("c2", "homozygous")]  # fmt: skip
 
 
 def test_lr_absence_refuses_existing_output(tmp_path: Path) -> None:

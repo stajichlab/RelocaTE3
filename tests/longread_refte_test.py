@@ -11,6 +11,7 @@ import pytest
 from RelocaTE3.longread.refte import (
     RefCopy,
     annotation_sha256,
+    is_non_te,
     read_annotation,
     read_family_map,
     write_bed,
@@ -76,7 +77,9 @@ def test_refcopy_validation(start, end, strand):
 def test_repeatmasker_coordinates_strand_and_ids(tmp_path):
     copies = read_annotation(_write(tmp_path / "ref.out", RM_TEXT))
     assert copies == [
-        RefCopy("Chr1:101-200:mPing", "Chr1", 100, 200, "mPing", "mPing", "+"),
+        RefCopy(
+            "Chr1:101-200:mPing", "Chr1", 100, 200, "mPing", "mPing", "+", "DNA/MITE"
+        ),
         RefCopy(
             "Chr2:1001-1430:Copia2_LTR",
             "Chr2",
@@ -85,6 +88,7 @@ def test_repeatmasker_coordinates_strand_and_ids(tmp_path):
             "Copia2_LTR",
             "Copia2_LTR",
             "-",
+            "LTR/Copia",
         ),
     ]
 
@@ -101,8 +105,17 @@ def test_repeatmasker_gz(tmp_path):
 def test_gff3_coordinates_names_and_ids(tmp_path):
     copies = read_annotation(_write(tmp_path / "ref.gff3", GFF_TEXT))
     assert copies == [
-        RefCopy("TE110448", "Chr1", 93, 366, "TYPEU4", "TYPEU4", "+"),
-        RefCopy("Chr1:1001-1100:mPing", "Chr1", 1000, 1100, "mPing", "mPing", "-"),
+        RefCopy("TE110448", "Chr1", 93, 366, "TYPEU4", "TYPEU4", "+", "DNA"),
+        RefCopy(
+            "Chr1:1001-1100:mPing",
+            "Chr1",
+            1000,
+            1100,
+            "mPing",
+            "mPing",
+            "-",
+            "DNA/MITE",
+        ),
     ]
 
 
@@ -236,6 +249,99 @@ def test_read_family_map_duplicates_and_bad_rows(tmp_path):
         read_family_map(_write(tmp_path / "d.tsv", "a\tX\na\tY\n"))
     with pytest.raises(ValueError):
         read_family_map(_write(tmp_path / "b.tsv", "a\n"))
+
+
+# ------------------------------------------------------------ non-TE classes
+
+NON_TE = [
+    "Simple_repeat",
+    "Low_complexity",
+    "Satellite",
+    "rRNA",
+    "tRNA",
+    "snRNA",
+    "scRNA",
+    "srpRNA",
+]
+
+
+def _rm_line(start: int, name: str, rm_class: str) -> str:
+    return (
+        f"  1000   1.0  0.0  0.0  Chr1  {start:8d} {start + 99:8d} (9800) +  "
+        f"{name}  {rm_class}  1  100  (0)  1\n"
+    )
+
+
+def test_refcopy_rm_class_defaults_to_dot():
+    assert RefCopy("id", "Chr1", 0, 10, "x", "x", "+").rm_class == "."
+
+
+def test_bed_rm_class_is_dot(tmp_path):
+    copies = read_annotation(_write(tmp_path / "ref.bed", BED_TEXT))
+    assert {c.rm_class for c in copies} == {"."}
+
+
+def test_gff3_without_class_is_dot(tmp_path):
+    path = _write(tmp_path / "r.gff3", "Chr1\tRM\tr\t1\t10\t.\t+\t.\tName=x\n")
+    assert read_annotation(path)[0].rm_class == "."
+
+
+@pytest.mark.parametrize("rm_class", NON_TE + ["satellite/centr", "SIMPLE_REPEAT"])
+def test_non_te_classes_skipped_repeatmasker(tmp_path, rm_class):
+    # Line 1 (mPing, DNA/MITE) kept; line 2 (the non-TE class) skipped.
+    text = _rm_line(101, "mPing", "DNA/MITE") + _rm_line(501, "(CT)n", rm_class)
+    stats: dict[str, int] = {}
+    copies = read_annotation(_write(tmp_path / "ref.out", text), stats=stats)
+    assert [c.name for c in copies] == ["mPing"]
+    assert stats == {"non_te_skipped": 1}
+
+
+@pytest.mark.parametrize("rm_class", NON_TE)
+def test_non_te_classes_skipped_gff3(tmp_path, rm_class):
+    text = (
+        "Chr1\tRM\tr\t1\t10\t.\t+\t.\tName=a;Class=LTR/Gypsy\n"
+        f"Chr1\tRM\tr\t20\t30\t.\t+\t.\tName=b;Class={rm_class}\n"
+        "Chr1\tRM\tr\t40\t50\t.\t+\t.\tName=c;Class=DNA\n"
+    )
+    stats: dict[str, int] = {}
+    copies = read_annotation(_write(tmp_path / "ref.gff3", text), stats=stats)
+    assert [(c.name, c.rm_class) for c in copies] == [
+        ("a", "LTR/Gypsy"),
+        ("c", "DNA"),
+    ]
+    assert stats == {"non_te_skipped": 1}
+
+
+def test_te_like_classes_kept(tmp_path):
+    # Unknown, Other, SINE, LINE, RC and a class merely containing "RNA" are kept.
+    classes = ["Unknown", "Other", "SINE", "LINE/L1", "RC/Helitron", "DNA/rRNA-like"]
+    text = "".join(_rm_line(101 + 200 * i, f"te{i}", c) for i, c in enumerate(classes))
+    stats: dict[str, int] = {}
+    copies = read_annotation(_write(tmp_path / "ref.out", text), stats=stats)
+    assert [c.rm_class for c in copies] == classes
+    assert stats == {"non_te_skipped": 0}
+
+
+def test_bed_unaffected_by_non_te_rule(tmp_path):
+    # BED has no class column: "(CT)n" is taken as given.
+    text = "Chr1\t0\t50\t(CT)n\t0\t+\nChr1\t60\t90\tSatellite\t0\t+\n"
+    copies = read_annotation(_write(tmp_path / "ref.bed", text))
+    assert [c.name for c in copies] == ["(CT)n", "Satellite"]
+
+
+def test_include_non_te_keeps_all(tmp_path):
+    text = "".join(_rm_line(101 + 200 * i, f"r{i}", c) for i, c in enumerate(NON_TE))
+    stats: dict[str, int] = {}
+    copies = read_annotation(
+        _write(tmp_path / "ref.out", text), include_non_te=True, stats=stats
+    )
+    assert [c.rm_class for c in copies] == NON_TE
+    assert stats == {"non_te_skipped": 0}
+
+
+def test_is_non_te():
+    assert is_non_te("Simple_repeat") and is_non_te("tRNA/x") and is_non_te("srprna")
+    assert not is_non_te(".") and not is_non_te("DNA") and not is_non_te("Unknown")
 
 
 # ------------------------------------------------------------------ dup ids

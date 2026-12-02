@@ -30,6 +30,16 @@ Family: ``family_map[name]`` when a map is given and holds the name, else
 the first word of the name split on whitespace and ``#`` (so
 ``Copia2_LTR#LTR/Copia`` -> ``Copia2_LTR``). Names missing from a map fall
 back to the first-word rule rather than being dropped or raising.
+
+RepeatMasker class (``RefCopy.rm_class``): the ``class/family`` column of a
+``.out`` file, the ``Class=`` attribute of a GFF3 feature, ``.`` when the
+file has none (always for BED). By default :func:`read_annotation` skips
+copies whose class, compared case-insensitively before any ``/``, is not a
+TE: ``Simple_repeat``, ``Low_complexity``, ``Satellite``, ``rRNA``,
+``tRNA``, ``snRNA``, ``scRNA``, ``srpRNA`` (:data:`NON_TE_CLASSES`;
+maintainer decision 2026-12-02). The rule is class-based only: a BED copy
+(class ``.``) is taken as given whatever its name. ``include_non_te=True``
+keeps every copy.
 """
 
 from __future__ import annotations
@@ -53,6 +63,22 @@ _EXTENSIONS = {".out": "repeatmasker", ".gff": "gff3", ".gff3": "gff3", ".bed": 
 _GZIP_MAGIC = b"\x1f\x8b"
 _FAMILY_SPLIT = re.compile(r"[\s#]")
 
+#: RepeatMasker classes (lower case, the part before any ``/``) that are not
+#: transposable elements; copies of these are skipped by default.
+NON_TE_CLASSES = frozenset(
+    c.lower()
+    for c in (
+        "Simple_repeat",
+        "Low_complexity",
+        "Satellite",
+        "rRNA",
+        "tRNA",
+        "snRNA",
+        "scRNA",
+        "srpRNA",
+    )
+)
+
 
 @dataclass(frozen=True)
 class RefCopy:
@@ -66,6 +92,7 @@ class RefCopy:
         name: Repeat name as given by the annotation.
         family: Family used for filtering and matching.
         strand: ``+``, ``-`` or ``.``.
+        rm_class: RepeatMasker class, e.g. ``DNA/MITE``; ``.`` when unknown.
     """
 
     copy_id: str
@@ -75,6 +102,7 @@ class RefCopy:
     name: str
     family: str
     strand: str
+    rm_class: str = "."
 
     def __post_init__(self) -> None:
         """Validate coordinates and strand.
@@ -145,9 +173,23 @@ def first_word_family(name: str) -> str:
     return family
 
 
+def is_non_te(rm_class: str) -> bool:
+    """Return True when a RepeatMasker class is not a TE class.
+
+    Args:
+        rm_class: Class such as ``Simple_repeat`` or ``tRNA/x``; ``.`` is
+            unknown and never non-TE.
+
+    Returns:
+        Whether the part before any ``/``, lower-cased, is in
+        :data:`NON_TE_CLASSES`.
+    """
+    return rm_class.split("/", 1)[0].strip().lower() in NON_TE_CLASSES
+
+
 # A parsed row before the family is assigned:
-# (copy_id, sequence_id, start0, end, name, strand)
-_Row = tuple[str, str, int, int, str, str]
+# (copy_id, sequence_id, start0, end, name, strand, rm_class)
+_Row = tuple[str, str, int, int, str, str, str]
 
 
 def _rows_repeatmasker(path: Path) -> list[_Row]:
@@ -170,6 +212,7 @@ def _rows_repeatmasker(path: Path) -> list[_Row]:
             te.end,
             te.name,
             te.strand,
+            te.family or ".",
         )
         for te in tes
     ]
@@ -228,6 +271,7 @@ def _rows_gff3(path: Path) -> list[_Row]:
                     end1,
                     name,
                     "." if strand == "?" else strand,
+                    unquote(attrs["Class"]) if attrs.get("Class") else ".",
                 )
             )
     return rows
@@ -251,7 +295,15 @@ def _rows_bed(path: Path) -> list[_Row]:
             chrom, start0, end, name = cols[0], int(cols[1]), int(cols[2]), cols[3]
             strand = cols[5] if len(cols) >= 6 and cols[5] else "."
             rows.append(
-                (f"{chrom}:{start0 + 1}-{end}:{name}", chrom, start0, end, name, strand)
+                (
+                    f"{chrom}:{start0 + 1}-{end}:{name}",
+                    chrom,
+                    start0,
+                    end,
+                    name,
+                    strand,
+                    ".",
+                )
             )
     return rows
 
@@ -265,6 +317,8 @@ def read_annotation(
     fmt: str | None = None,
     family_map: Mapping[str, str] | None = None,
     families: Collection[str] | None = None,
+    include_non_te: bool = False,
+    stats: dict[str, int] | None = None,
 ) -> list[RefCopy]:
     """Read a reference TE annotation into sorted :class:`RefCopy` records.
 
@@ -276,6 +330,10 @@ def read_annotation(
         family_map: Optional repeat name -> family; names it lacks keep the
             first-word family rule.
         families: When given, keep only copies whose family is in it.
+        include_non_te: Keep copies of non-TE RepeatMasker classes
+            (:func:`is_non_te`); by default they are skipped.
+        stats: When given, ``stats["non_te_skipped"]`` is set to the number
+            of copies skipped as non-TE (counted before ``families``).
 
     Returns:
         Copies sorted by ``(sequence_id, start, end, copy_id)``.
@@ -294,15 +352,23 @@ def read_annotation(
 
     copies: list[RefCopy] = []
     seen: set[str] = set()
-    for copy_id, chrom, start, end, name, strand in rows:
+    non_te = 0
+    for copy_id, chrom, start, end, name, strand, rm_class in rows:
         if copy_id in seen:
             raise ValueError(f"{path}: duplicate copy id {copy_id!r}")
         seen.add(copy_id)
+        if not include_non_te and is_non_te(rm_class):
+            non_te += 1
+            continue
         if family_map is not None and name in family_map:
             family = family_map[name]
         else:
             family = first_word_family(name)
-        copies.append(RefCopy(copy_id, chrom, start, end, name, family, strand))
+        copies.append(
+            RefCopy(copy_id, chrom, start, end, name, family, strand, rm_class)
+        )
+    if stats is not None:
+        stats["non_te_skipped"] = non_te
 
     if families is not None:
         keep = set(families)
