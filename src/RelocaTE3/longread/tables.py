@@ -12,7 +12,10 @@ sites), ``lr-te-hits`` (TE-library alignments of signature sequences, with
 a ``.`` row for a signature with no hit) and ``lr-calls`` (insertion calls;
 ``filter`` is ``PASS`` or the comma-joined failed checks) and ``lr-sites``
 (placed insertions: the call columns, then breakpoint, TSD and placement;
-metadata ``consensus_engine``).
+metadata ``consensus_engine``) and ``lr-genotypes`` (the site columns, then
+``alt_reads``, ``ref_reads``, ``allele_fraction``, ``af_low``, ``af_high``
+(95% Wilson interval), ``genotype`` and ``genotype_lr``; metadata
+``consensus_engine``).
 
 ``lr-sites`` columns after the call's: ``breakpoint`` (0-based insertion
 point; TSD = reference[breakpoint - tsd_length : breakpoint]; for a
@@ -42,8 +45,8 @@ from pathlib import Path
 from typing import TextIO, TypeVar
 
 from RelocaTE3.longread.model import (
-    Call, CallTier, ClipSide, Cluster, FilterReason, Locus, Placement,
-    ReadType, Signature, SignatureKind, Site, TeHit,
+    Call, CallTier, ClipSide, Cluster, FilterReason, Genotype, Locus,
+    Placement, ReadType, Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 
 T = TypeVar("T")
@@ -53,6 +56,7 @@ CLUSTER_SCHEMA = "lr-clusters"
 TE_HIT_SCHEMA = "lr-te-hits"
 CALL_SCHEMA = "lr-calls"
 SITE_SCHEMA = "lr-sites"
+GENOTYPE_SCHEMA = "lr-genotypes"
 VERSION = 1
 _MAGIC = "#relocate3:"
 _META_KEYS = ("read_type", "reference_id")
@@ -81,6 +85,10 @@ CALL_COLUMNS = (
 SITE_COLUMNS = (
     "site_id", *CALL_COLUMNS, "breakpoint", "tsd", "tsd_length", "placement",
     "consensus_length", "insert_length", "families", "split_from",
+)  # fmt: skip
+GENOTYPE_COLUMNS = (
+    *SITE_COLUMNS, "alt_reads", "ref_reads", "allele_fraction", "af_low",
+    "af_high", "genotype", "genotype_lr",
 )  # fmt: skip
 PASS = "PASS"
 EMPTY = "."  # written for an empty tsd, families or split_from
@@ -654,3 +662,89 @@ def read_sites(
     """
     return _read_table(path, SITE_SCHEMA, SITE_COLUMNS, _site_from,
                        ("consensus_engine",))  # fmt: skip
+
+
+def _genotype_fields(g: Genotype) -> tuple[object, ...]:
+    return (
+        *_site_fields(g.site), g.alt_reads, g.ref_reads,
+        _fraction(g.allele_fraction), _fraction(g.af_low),
+        _fraction(g.af_high), g.genotype, _fraction(g.genotype_lr),
+    )  # fmt: skip
+
+
+def _genotype_from(f: list[str]) -> Genotype:
+    n = len(SITE_COLUMNS)
+    rest = f[n:]
+    return Genotype(
+        site=_site_from(f[:n]),
+        alt_reads=int(rest[0]),
+        ref_reads=int(rest[1]),
+        allele_fraction=float(rest[2]),
+        af_low=float(rest[3]),
+        af_high=float(rest[4]),
+        genotype=rest[5],
+        genotype_lr=float(rest[6]),
+    )
+
+
+def write_genotypes(
+    path: str | os.PathLike[str],
+    genotypes: Iterable[Genotype],
+    *,
+    read_type: ReadType,
+    reference_id: str,
+    consensus_engine: str,
+) -> int:
+    """Write genotypes to a new ``lr-genotypes`` v1 TSV.gz file.
+
+    Each row is the site in ``lr-sites`` columns, then ``alt_reads``,
+    ``ref_reads``, ``allele_fraction``, ``af_low``, ``af_high``,
+    ``genotype`` and ``genotype_lr``; the four floats have 4 decimals.
+    The site's ``te_sequence`` is not written.
+
+    Args:
+        path: Output path; must not exist.
+        genotypes: Genotypes to write, consumed once.
+        read_type: Read technology, recorded in the schema line.
+        reference_id: Reference identifier, recorded in the schema line.
+        consensus_engine: Consensus tool used for the sites, recorded in the
+            schema line.
+
+    Returns:
+        Number of rows written.
+
+    Raises:
+        FileExistsError: If ``path`` already exists.
+        ValueError: As :func:`write_sites` for the site fields, or if
+            ``consensus_engine`` is empty or has a tab or newline.
+    """
+    return _write_table(path, GENOTYPE_SCHEMA, GENOTYPE_COLUMNS, genotypes,
+                        _genotype_fields, read_type, reference_id,
+                        {"consensus_engine": consensus_engine})  # fmt: skip
+
+
+def read_genotypes(
+    path: str | os.PathLike[str],
+) -> tuple[dict[str, str], Iterator[Genotype]]:
+    """Read an ``lr-genotypes`` v1 TSV.gz file.
+
+    The schema line and header are checked before returning; rows are
+    streamed by the returned iterator. The site's ``te_sequence`` reads
+    back as ``""``.
+
+    Args:
+        path: Input path.
+
+    Returns:
+        The metadata (``schema``, ``version``, ``read_type``,
+        ``reference_id``, ``consensus_engine``) and an iterator over the
+        genotypes.
+
+    Raises:
+        ValueError: On a wrong schema, unknown version, changed header or
+            missing ``consensus_engine``; the iterator raises it, naming the
+            line, on a row with the wrong field count or a bad value
+            (including one :class:`Genotype` rejects).
+    """
+    return _read_table(path, GENOTYPE_SCHEMA, GENOTYPE_COLUMNS,
+                       _genotype_from, ("consensus_engine",))  # fmt: skip

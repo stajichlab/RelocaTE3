@@ -1,4 +1,4 @@
-"""Long-read subcommands: lr-align, -signatures, -cluster, -annotate, -call, -place.
+"""Long-read subcommands: lr-align through lr-export.
 
 Each stage reads the previous stage's file and writes one file into
 ``--outdir``, named after ``--sample``, and appends one row to
@@ -25,6 +25,30 @@ Each stage reads the previous stage's file and writes one file into
   outputs and their ``.partial`` files are checked for before any work.
   The FASTA is written first and the table last (it marks completion); a
   failed table write removes the FASTA.
+- ``lr-genotype``: sites + clusters + signatures + BAM/CRAM ->
+  ``<sample>.genotypes.tsv.gz`` (alt and ref reads, allele fraction with a
+  Wilson interval, genotype class; the sites' consensus engine in the
+  schema line). The three tables must share read type and reference id,
+  and the BAM/CRAM's sidecar, if any, must match them. No calls file is
+  read: the sites table holds each call's cluster ids.
+- ``lr-export``: genotypes -> the short-read per-sample files, named as
+  the short-read path names them, ``<target>.<te-name>.all_nonref_insert``
+  + ``.txt``, ``.gff``, the ``write_insertion_tiers`` tiers
+  (``.raw``/``.all``/``.high_conf`` ``.txt``/``.gff``) and
+  ``.characTErized.txt``/``.gff``, for PASS sites only (formats:
+  :mod:`RelocaTE3.longread.export`). No reference TE annotation is passed
+  to ``write_insertion_tiers``, so ``.all`` equals ``.raw`` (the boundary
+  filter comes with L5b); ``.gff`` is the tiers' headline set and must
+  equal ``.raw.gff``. ``--target`` defaults to ``ALL`` and
+  ``--te-name`` to ``repeat``, the short-read defaults (find-insertions,
+  run-all, Nextflow ``params.target``/``params.te_name``); ``--sample`` is
+  the strain column, not part of the names, so one sample per
+  ``--outdir``. Every output and its ``.partial`` are checked for, and two
+  PASS sites on one ``cohort`` site key (chromosome, start, end, strand,
+  TE) are refused, before anything is written. The files are written into
+  a staging directory ``.<target>.<te-name>.lr-export.partial`` in
+  ``--outdir`` and then renamed into place, ``characTErized.txt`` last; a
+  failure removes every file this run wrote.
 
 The table outputs keep their input's read type and reference id.
 
@@ -36,8 +60,10 @@ exits 1. No stage overwrites an existing output.
 from __future__ import annotations
 
 import argparse
+import gzip
 import logging
 import os
+import shutil
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -52,14 +78,23 @@ from RelocaTE3.longread.call import (
 )  # fmt: skip
 from RelocaTE3.longread.cluster import ClusterParams, cluster_signatures
 from RelocaTE3.longread.consensus import ENGINES, resolve_engine
-from RelocaTE3.longread.model import Reference, ReadType, TeHit
+from RelocaTE3.longread.export import (
+    CHARACTERIZED_GFF_HEADER, CHARACTERIZED_HEADER, characterized_gff_lines,
+    cohort_site_key, export_rows,
+)  # fmt: skip
+from RelocaTE3.longread.genotype import (
+    ERROR_RATE, MIN_DEPTH, MIN_MAPQ, SOMATIC_AF, check_params, genotype_sites,
+)  # fmt: skip
+from RelocaTE3.longread.model import GENOTYPES, Reference, ReadType, TeHit
 from RelocaTE3.longread.place import place_calls, write_insert_fasta
 from RelocaTE3.longread.placements import iter_placements
 from RelocaTE3.longread.reference import LinearFastaReferenceSpace
 from RelocaTE3.longread.signatures import SignatureParams, collect_signatures
 from RelocaTE3.longread.tables import (
-    read_calls, read_clusters, read_signatures, read_te_hits, write_calls,
-    write_clusters, write_signatures, write_sites, write_te_hits,
+    read_calls, read_clusters, read_genotypes, read_signatures, read_sites,
+    read_te_hits,
+    write_calls, write_clusters, write_genotypes, write_signatures, write_sites,
+    write_te_hits,
 )  # fmt: skip
 from RelocaTE3.longread.timing import StageCounts, stage_timer
 
@@ -176,21 +211,34 @@ def _read_meta(path: Path) -> dict[str, str]:
     return meta
 
 
-def _check_meta(alignment: Path, reference_id: str, read_type: ReadType) -> None:
-    """Compare the alignment's sidecar, if any, with the given options."""
+def _check_meta(alignment: Path, reference_id: str, read_type: ReadType,
+                source: str = "--reference-id") -> None:  # fmt: skip
+    """Compare the alignment's sidecar, if any, with the given values.
+
+    ``source`` names where ``reference_id`` and ``read_type`` came from, for
+    the messages: the default means the ``--reference-id`` and
+    ``--read-type`` options; lr-genotype passes its sites file path.
+    """
+
+    def given(key: str, value: object) -> str:
+        if source == "--reference-id":
+            option = "--reference-id" if key == "reference_id" else "--read-type"
+            return f"{option} {value!r}"
+        return f"{key} {value!r} from {source}"
+
     path = _meta_path(alignment)
     if not os.path.lexists(path):  # a dangling link or directory fails in _read_meta
-        log.info("no sidecar %s (a user BAM/CRAM); --reference-id %r and "
-                 "--read-type %s are not checked", path, reference_id,
-                 read_type)  # fmt: skip
+        log.info("no sidecar %s (a user BAM/CRAM); %s and %s are not checked",
+                 path, given("reference_id", reference_id),
+                 given("read_type", read_type.value))  # fmt: skip
         return
     meta = _read_meta(path)
-    for key, given, option in (("reference_id", reference_id, "--reference-id"),
-                               ("read_type", read_type.value, "--read-type")):  # fmt: skip
+    for key, value in (("reference_id", reference_id),
+                       ("read_type", read_type.value)):  # fmt: skip
         if key not in meta:
             raise ValueError(f"{path}: sidecar has no {key}")
-        if meta[key] != given:
-            raise ValueError(f"{option} {given!r} differs from {key} "
+        if meta[key] != value:
+            raise ValueError(f"{given(key, value)} differs from {key} "
                              f"{meta[key]!r} recorded by lr-align in {path}")  # fmt: skip
     log.info("sidecar %s matches (reference_id %s, read_type %s)", path,
              reference_id, read_type)  # fmt: skip
@@ -499,6 +547,182 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- lr-genotype ------------------------------------------------------------
+
+
+def cmd_lr_genotype(args: argparse.Namespace) -> int:
+    """Genotype sites: alt and ref reads, allele fraction and class."""
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    out = outdir / f"{args.sample}.genotypes.tsv.gz"
+    stats: dict[str, int] = {}
+    with stage_timer(outdir, "lr-genotype", args.sample) as counts:
+        check_params(error_rate=args.error_rate, somatic_af=args.somatic_af,
+                     min_depth=args.min_depth, min_mapq=args.min_mapq)  # fmt: skip
+        site_path = _require_file(Path(args.sites), "sites file")
+        clu_path = _require_file(Path(args.clusters), "clusters file")
+        sig_path = _require_file(Path(args.signatures), "signatures file")
+        bam = _require_file(Path(args.bam), "alignment file")
+        _require_genome_for_cram(bam, args.genome)
+        if args.genome is not None:
+            _require_file(Path(args.genome), "genome FASTA")
+        _refuse_existing(out, Path(f"{out}.partial"))
+        site_meta, site_iter = read_sites(site_path)
+        clu_meta, cluster_iter = read_clusters(clu_path)
+        sig_meta, signature_iter = read_signatures(sig_path)
+        _check_same_origin([(site_path, site_meta), (clu_path, clu_meta),
+                            (sig_path, sig_meta)])  # fmt: skip
+        read_type = _read_type_of(site_meta, site_path)
+        _check_meta(bam, site_meta["reference_id"], read_type, source=str(site_path))
+        log.info("genotype parameters: min_mapq=%d error_rate=%g somatic_af=%g "
+                 "min_depth=%d", args.min_mapq, args.error_rate,
+                 args.somatic_af, args.min_depth)  # fmt: skip
+        sites = list(_counted(site_iter, counts))
+        # Keep only what the sites need: their clusters, and a read id (not
+        # the whole signature, with its sequences) per member signature.
+        wanted = {cid for s in sites for cid in s.call.cluster_ids}
+        clusters = {c.cluster_id: c for c in cluster_iter if c.cluster_id in wanted}
+        wanted_sigs = {sid for c in clusters.values() for sid in c.signature_ids}
+        signature_reads = {s.signature_id: s.read_id for s in signature_iter
+                           if s.signature_id in wanted_sigs}  # fmt: skip
+        genotypes = genotype_sites(
+            sites, clusters, signature_reads, bam, reference_fasta=args.genome,
+            min_mapq=args.min_mapq, error_rate=args.error_rate,
+            somatic_af=args.somatic_af, min_depth=args.min_depth, stats=stats,
+        )  # fmt: skip
+        counts.records_out = write_genotypes(
+            out, genotypes, read_type=read_type,
+            reference_id=site_meta["reference_id"],
+            consensus_engine=site_meta["consensus_engine"],
+        )  # fmt: skip
+    log.info("genotype stats: %s", stats)
+    log.info("genotypes by class: %s",
+             ", ".join(f"{c} {stats[c]}" for c in GENOTYPES if stats.get(c)))  # fmt: skip
+    log.info("lr-genotype wrote %s (%d genotypes from %d sites)",
+             out, counts.records_out, counts.records_in)  # fmt: skip
+    return 0
+
+
+# --- lr-export --------------------------------------------------------------
+
+#: The short-read ``--te-name`` default (cli.py find-insertions/run-all,
+#: nextflow.config ``te_name``); it names the files, never a row's TE.
+EXPORT_TE_NAME = "repeat"
+#: The short-read ``--target`` default (cli.py find-insertions/run-all/
+#: sample-stats, nextflow.config ``target``); it names the files only.
+EXPORT_TARGET = "ALL"
+#: Suffixes after ``<target>.<te>.all_nonref_insert``, in rename order: the
+#: table and its tier files (names from insertions.write_insertion_tiers),
+#: then characTErized, whose ``.txt`` (the cohort input) goes last.
+EXPORT_SUFFIXES = (
+    ".txt", ".gff", ".raw.txt", ".raw.gff", ".all.txt", ".all.gff",
+    ".high_conf.txt", ".high_conf.gff",
+    ".characTErized.gff", ".characTErized.txt",
+)  # fmt: skip
+
+
+def _sequence_order(path: Path) -> list[str]:
+    """Sequence names in reference order from a FASTA (or its ``.fai``) or a FAI."""
+    fai = path if path.name.endswith(".fai") else Path(f"{path}.fai")
+    if fai.is_file():
+        with fai.open() as fh:
+            return [line.split("\t", 1)[0] for line in fh if line.strip()]
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt") as fh:
+        return [line[1:].split(maxsplit=1)[0] for line in fh
+                if line.startswith(">") and line[1:].strip()]  # fmt: skip
+
+
+def _check_site_keys(genotypes: list, te_name: str) -> None:
+    """Refuse two PASS sites on one cohort site key (cohort would fail later)."""
+    seen: dict[tuple, str] = {}
+    for gt in genotypes:
+        if not gt.site.call.passed:
+            continue
+        key = cohort_site_key(gt, te_name)
+        if key in seen:
+            chrom, start, end, strand, te = key
+            raise ValueError(
+                f"sites {seen[key]} and {gt.site.site_id} share the cohort site "
+                f"key {chrom}:{start}..{end} strand {strand} TE {te}; cohort "
+                "needs one row per site key and sample")  # fmt: skip
+        seen[key] = gt.site.site_id
+
+
+def _write_lines(path: Path, lines: list[str], header: str | None = None) -> None:
+    with path.open("w") as fh:
+        if header is not None:
+            fh.write(header + "\n")
+        fh.writelines(line + "\n" for line in lines)
+
+
+def cmd_lr_export(args: argparse.Namespace) -> int:
+    """Write the short-read per-sample files for the PASS genotyped sites."""
+    # Function-local: insertions imports the short-read stack, needed only here.
+    from RelocaTE3.insertions import write_insertion_tiers
+
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    # The short-read names (cli.py run-all/run-batch, insertions.py); the
+    # sample is the strain column only.
+    stem = f"{args.target}.{args.te_name}.all_nonref_insert"
+    finals = [outdir / f"{stem}{suffix}" for suffix in EXPORT_SUFFIXES]
+    staging = outdir / f".{args.target}.{args.te_name}.lr-export.partial"
+    with stage_timer(outdir, "lr-export", args.sample) as counts:
+        gpath = _require_file(Path(args.genotypes), "genotypes file")
+        order = None
+        if args.genome is not None:
+            order = _sequence_order(_require_file(Path(args.genome), "genome"))
+        try:
+            _refuse_existing(staging, *finals,
+                             *(Path(f"{p}.partial") for p in finals))  # fmt: skip
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"{exc}; lr-export file names do not include the sample; use "
+                "one --outdir per sample") from exc  # fmt: skip
+        _, genotype_iter = read_genotypes(gpath)
+        genotypes = list(_counted(genotype_iter, counts))
+        _check_site_keys(genotypes, args.te_name)
+        nonref, characterized = export_rows(genotypes, args.sample, args.te_name,
+                                            sequence_order=order)  # fmt: skip
+        renamed: list[Path] = []
+        staging.mkdir()
+        try:
+            table = staging / f"{stem}.txt"
+            _write_lines(table, nonref)
+            # The tiers write every GFF, <stem>.gff as the headline set. No
+            # PASS row has a low-confidence class in its TSD column, so the
+            # headline must be the full (raw) set.
+            tiers = write_insertion_tiers(table, args.sample)
+            if tiers["final"].read_bytes() != tiers["raw"].read_bytes():
+                raise RuntimeError(f"headline GFF {stem}.gff differs from "
+                                   f"{stem}.raw.gff")  # fmt: skip
+            _write_lines(staging / f"{stem}.characTErized.gff",
+                         characterized_gff_lines(characterized),
+                         CHARACTERIZED_GFF_HEADER)  # fmt: skip
+            _write_lines(staging / f"{stem}.characTErized.txt", characterized,
+                         CHARACTERIZED_HEADER)  # fmt: skip
+            unexpected = {p.name for p in staging.iterdir()} - {p.name for p in finals}
+            if unexpected:
+                raise RuntimeError(f"unexpected export files: {sorted(unexpected)}")
+            for final in finals:
+                os.replace(staging / final.name, final)
+                renamed.append(final)
+        except BaseException:
+            for path in renamed:
+                path.unlink(missing_ok=True)
+            raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        counts.records_out = len(characterized)
+    by_class = Counter(g.genotype for g in genotypes if g.site.call.passed)
+    log.info("exported by genotype: %s",
+             ", ".join(f"{c} {by_class[c]}" for c in GENOTYPES if by_class.get(c)))  # fmt: skip
+    log.info("lr-export wrote %s.* in %s (%d PASS sites of %d genotypes)",
+             stem, outdir, counts.records_out, counts.records_in)  # fmt: skip
+    return 0
+
+
 # --- parsers ----------------------------------------------------------------
 
 
@@ -647,8 +871,60 @@ def _menu_lr_place(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return parser
 
 
+def _menu_lr_genotype(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    _add_sample_outdir(parser)
+    parser.add_argument("--sites", required=True,
+                        help="Sites file from lr-place")  # fmt: skip
+    parser.add_argument("--clusters", required=True,
+                        help="Clusters file the sites' calls were made from")  # fmt: skip
+    parser.add_argument("--signatures", required=True,
+                        help="Signatures file the clusters were made from")  # fmt: skip
+    parser.add_argument("--bam", required=True,
+                        help="Long-read BAM/CRAM the signatures came from")  # fmt: skip
+    parser.add_argument("--genome", default=None,
+                        help="Reference genome FASTA; needed only for a CRAM")  # fmt: skip
+    parser.add_argument("--error-rate", type=float, default=ERROR_RATE,
+                        help="Per-read error rate of the genotype likelihood")  # fmt: skip
+    parser.add_argument("--somatic-af", type=float, default=SOMATIC_AF,
+                        help="Fixed allele fraction of the somatic model; "
+                        "needs error rate < it < 0.5")  # fmt: skip
+    parser.add_argument("--min-depth", type=int, default=MIN_DEPTH,
+                        help="Fewest alt + ref reads to classify; fewer gives "
+                        "'other'")  # fmt: skip
+    parser.add_argument("--min-mapq", type=int, default=MIN_MAPQ,
+                        help="Lowest MAPQ of a reference read; keep it equal "
+                        "to lr-signatures --min-mapq so alt and ref reads "
+                        "pass the same filter")  # fmt: skip
+    parser.set_defaults(func=cmd_lr_genotype)
+    return parser
+
+
+def _menu_lr_export(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    parser.add_argument("--sample", required=True,
+                        help="Sample name; the strain column of every row "
+                        "(not part of the file names)")  # fmt: skip
+    parser.add_argument("-o", "--outdir", required=True,
+                        help="Output directory (created if missing); one "
+                        "sample per directory, as the short-read results/")  # fmt: skip
+    parser.add_argument("--genotypes", required=True,
+                        help="Genotypes file from lr-genotype")  # fmt: skip
+    parser.add_argument("-c", "--target", default=EXPORT_TARGET,
+                        help="Target label in the output file names, as the "
+                        "short-read --target (default: %(default)s)")  # fmt: skip
+    parser.add_argument("--te-name", dest="te_name", default=EXPORT_TE_NAME,
+                        help="TE label in the output file names, as the "
+                        "short-read --te-name (default: %(default)s); a row's "
+                        "TE column is its family")  # fmt: skip
+    parser.add_argument("--genome", default=None,
+                        help="Reference FASTA or .fai, used only to order the "
+                        "all_nonref_insert rows by sequence as the short-read "
+                        "table is; without it, by sequence name")  # fmt: skip
+    parser.set_defaults(func=cmd_lr_export)
+    return parser
+
+
 def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
-    """Add the lr-align, -signatures, -cluster, -annotate, -call and -place commands."""
+    """Add the lr-align, -signatures, -cluster, -annotate, -call, -place, -genotype, -export commands."""
     # Function-local to avoid a circular import (RelocaTE3.cli imports this
     # module); _add_common_args stays private because RelocaTE3/cli.py is not
     # edited beyond registering these commands.
@@ -656,38 +932,38 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
 
     menus = [
         (_menu_lr_align, "lr-align",
-         "Long reads, 1/6: align reads (or link a BAM/CRAM) to the genome",
+         "Long reads, 1/8: align reads (or link a BAM/CRAM) to the genome",
          "Align long reads with minimap2 (preset from --read-type) into a "
          "sorted, indexed <outdir>/<sample>.lr.bam, or check an existing "
          "coordinate-sorted, indexed BAM/CRAM against --genome and symlink it "
          "(and its index) as <outdir>/<sample>.lr.bam or .lr.cram. Appends a "
          "row to <outdir>/timing.tsv."),
         (_menu_lr_signatures, "lr-signatures",
-         "Long reads, 2/6: extract insertion signatures from the alignment",
+         "Long reads, 2/8: extract insertion signatures from the alignment",
          "Turn primary and supplementary alignments into insertion signatures "
          "(CIGAR insertions, split-read gaps, long soft clips) in "
          "<outdir>/<sample>.signatures.tsv.gz. Appends a row to "
          "<outdir>/timing.tsv."),
         (_menu_lr_cluster, "lr-cluster",
-         "Long reads, 3/6: cluster signatures into candidate insertion sites",
+         "Long reads, 3/8: cluster signatures into candidate insertion sites",
          "Cluster the signatures of one sample into candidate insertion sites "
          "in <outdir>/<sample>.clusters.tsv.gz, keeping the input's read type "
          "and reference id. Appends a row to <outdir>/timing.tsv."),
         (_menu_lr_annotate, "lr-annotate",
-         "Long reads, 4/6: annotate signatures against the TE library",
+         "Long reads, 4/8: annotate signatures against the TE library",
          "Align every signature's sequence to the TE library with one "
          "minimap2 run and write all hits (one no-hit row for a signature "
          "without a hit) to <outdir>/<sample>.te_hits.tsv.gz, keeping the "
          "input's read type and reference id. Appends a row to "
          "<outdir>/timing.tsv."),
         (_menu_lr_call, "lr-call",
-         "Long reads, 5/6: call TE insertion sites from clusters",
+         "Long reads, 5/8: call TE insertion sites from clusters",
          "Merge same-family clusters, vote the family and strand, and filter "
          "the calls into <outdir>/<sample>.calls.tsv.gz (PASS or the failed "
          "checks). The clusters, signatures and TE hits must share read "
          "type and reference id. Appends a row to <outdir>/timing.tsv."),
         (_menu_lr_place, "lr-place",
-         "Long reads, 6/6: place calls exactly (consensus, breakpoint, TSD)",
+         "Long reads, 6/8: place calls exactly (consensus, breakpoint, TSD)",
          "Build a consensus of each call's reads, align its junctions to the "
          "genome and its sequence to the TE library, and write the exact "
          "breakpoint, TSD and placement of every call to "
@@ -695,6 +971,27 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
          "<outdir>/<sample>.te_insertions.fa. The calls, clusters and "
          "signatures must share read type and reference id. Appends a row to "
          "<outdir>/timing.tsv."),
+        (_menu_lr_genotype, "lr-genotype",
+         "Long reads, 7/8: genotype sites (allele fraction, class)",
+         "Count each site's alt reads (its call's reads) and ref reads "
+         "(alignments crossing the empty site), and write the allele "
+         "fraction, its 95% Wilson interval and the genotype class "
+         "(homozygous, heterozygous, somatic_insertion, other) to "
+         "<outdir>/<sample>.genotypes.tsv.gz. The sites, clusters and "
+         "signatures must share read type and reference id. Appends a row to "
+         "<outdir>/timing.tsv."),
+        (_menu_lr_export, "lr-export",
+         "Long reads, 8/8: export short-read-format files (all_nonref_insert, "
+         "tiers, characTErized)",
+         "Write the PASS genotyped sites in the short-read per-sample formats "
+         "into <outdir>/<target>.<te-name>.all_nonref_insert.txt and .gff "
+         "(the short-read names; the sample is the strain column), "
+         "the insertion tiers (.raw, .all, .high_conf; no reference TE "
+         "annotation is passed, so the .all tier equals .raw: the "
+         "reference-TE boundary filter comes with L5b), and "
+         ".characTErized.txt/.gff, which relocaTE3 cohort reads. Refuses "
+         "existing outputs and two sites on one cohort site key. Appends a "
+         "row to <outdir>/timing.tsv."),
     ]  # fmt: skip
     for menu, name, help, description in menus:
         parser = subparsers.add_parser(

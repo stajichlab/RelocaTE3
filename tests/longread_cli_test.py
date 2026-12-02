@@ -1,4 +1,4 @@
-"""The lr-align, lr-signatures and lr-cluster subcommands.
+"""The long-read subcommands (lr-align through lr-export).
 
 Parser tests need no tools; the end-to-end tests align the synthetic genome
 and reads of ``tests/longread_align_test.py`` (a 1 kb insert at 10 kb) with
@@ -18,11 +18,12 @@ from RelocaTE3.cli import main
 from RelocaTE3.longread import cli as lr_cli
 from RelocaTE3.longread.model import (
     NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Locus, Placement,
-    ReadType, Signature, SignatureKind, TeHit,
+    ReadType, Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.tables import (
-    read_calls, read_clusters, read_signatures, read_sites, read_te_hits,
-    write_calls, write_clusters, write_signatures, write_te_hits,
+    read_calls, read_clusters, read_genotypes, read_signatures, read_sites,
+    read_te_hits, write_calls, write_clusters, write_signatures, write_sites,
+    write_te_hits,
 )  # fmt: skip
 from tests import longread_align_test
 from tests.longread_align_test import HAVE_TOOLS, INS_AT, _bam
@@ -55,6 +56,8 @@ LR_COMMANDS = [
     "lr-annotate",
     "lr-call",
     "lr-place",
+    "lr-genotype",
+    "lr-export",
 ]
 
 
@@ -75,8 +78,11 @@ def test_top_level_help_lists_long_read_commands(
         assert command in out
     flat = " ".join(out.split())  # help text is wrapped
     for n, _ in enumerate(LR_COMMANDS, start=1):
-        assert f"Long reads, {n}/6" in flat
-    assert "Long reads, 6/6: place calls exactly (consensus, breakpoint, TSD)" in flat
+        assert f"Long reads, {n}/8" in flat
+    assert "Long reads, 6/8: place calls exactly (consensus, breakpoint, TSD)" in flat
+    assert "Long reads, 7/8: genotype sites (allele fraction, class)" in flat
+    assert ("Long reads, 8/8: export short-read-format files (all_nonref_insert, "
+            "tiers, characTErized)") in flat  # fmt: skip
 
 
 def test_lr_align_rejects_reads_and_bam_together(
@@ -617,7 +623,7 @@ def test_end_to_end_five_stages(
 
 
 @needs_tools
-def test_end_to_end_six_stages(
+def test_end_to_end_eight_stages(
     lr_synthetic: tuple[Path, Path], tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("INFO")
@@ -668,6 +674,43 @@ def test_end_to_end_six_stages(
     assert int(rows[-1]["records_out"]) == len(sites)
     assert "consensus engine: spoa" in caplog.text
     assert "sites by placement:" in caplog.text
+    # Stage 7: every synthetic read carries the insert, none crosses as ref.
+    # 3 reads are below the default --min-depth 5 (class other), so 3 here:
+    # hom 3*ln 0.98 = -0.0606 beats het 3*ln 0.5 = -2.0794.
+    assert main(["lr-genotype", *so, "--sites", str(out / "S.sites.tsv.gz"),
+                 "--clusters", str(clusters), "--signatures", str(sigs),
+                 "--bam", str(out / "S.lr.bam"), "--min-depth", "3"]) == 0  # fmt: skip
+    gmeta, genotypes = read_genotypes(out / "S.genotypes.tsv.gz")
+    genotypes = list(genotypes)
+    assert gmeta["consensus_engine"] == "spoa" and gmeta["read_type"] == "hifi"
+    assert len(genotypes) == len(sites)
+    (g,) = [g for g in genotypes if g.site.call.passed]
+    assert g.site.site_id == site.site_id
+    # The synthetic set has 3 reads, all carrying the insert.
+    assert (g.alt_reads, g.ref_reads, g.allele_fraction) == (3, 0, 1.0)
+    assert g.genotype == "homozygous"
+    rows = _timing(out)
+    assert rows[-1]["stage"] == "lr-genotype" and rows[-1]["status"] == "ok"
+    assert int(rows[-1]["records_in"]) == len(sites)
+    assert int(rows[-1]["records_out"]) == len(genotypes)
+    assert "genotypes by class:" in caplog.text
+    # Stage 8: the short-read files; the one PASS site, no TSD (UNK) on the
+    # base before the insertion (1-based INS_AT), TE the library family.
+    assert main(["lr-export", *so, "--genotypes", str(out / "S.genotypes.tsv.gz"),
+                 "--genome", str(fa)]) == 0  # fmt: skip
+    char = (out / "ALL.repeat.all_nonref_insert.characTErized.txt").read_text()
+    header, *char_rows = char.splitlines()
+    assert header.startswith("strain\tTE\tTSD\tchromosome.pos\t")
+    assert len(char_rows) == 1
+    f = char_rows[0].split("\t")
+    assert f[:8] == ["S", "synTE", "UNK", f"chr1:{INS_AT}..{INS_AT}", f[4], "3", "0",
+                     "homozygous"]  # fmt: skip
+    nonref = (out / "ALL.repeat.all_nonref_insert.txt").read_text().splitlines()
+    assert len(nonref) == 1 and nonref[0].startswith("synTE\tUNK\tS\tchr1\t")
+    assert (out / "ALL.repeat.all_nonref_insert.high_conf.gff").is_file()
+    rows = _timing(out)
+    assert (rows[-1]["stage"], rows[-1]["status"], rows[-1]["records_in"],
+            rows[-1]["records_out"]) == ("lr-export", "ok", str(len(genotypes)), "1")  # fmt: skip
 
 
 # --- lr-place on hand-written tables ---------------------------------------------
@@ -788,6 +831,145 @@ def test_lr_place_missing_input_is_an_error(tmp_path: Path, which: int) -> None:
     args[which] = str(tmp_path / "nope")
     out = tmp_path / "o"
     assert main(["lr-place", "--sample", "S", "-o", str(out), *args]) == 1
+    assert _timing(out)[0]["status"] == "FileNotFoundError"
+
+
+# --- lr-genotype on hand-written tables ------------------------------------------
+
+
+def _genotype_tables(tmp_path: Path, *, sites_ref: str = "ref",
+                     sidecar_ref: str | None = None) -> list[str]:  # fmt: skip
+    """One unplaced site at chr1:500 with one clip read; r1 crosses as ref."""
+    clip = _clip("c1", "r9", 500)
+    paths = {k: tmp_path / f"in.{k}.tsv.gz" for k in ("sites", "clusters", "sigs")}
+    write_signatures(paths["sigs"], [clip], read_type=ReadType.HIFI,
+                     reference_id="ref")  # fmt: skip
+    write_clusters(paths["clusters"], [_cluster("k2", 500, [clip])],
+                   read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
+    site = Site(
+        site_id="ref:chr1:500", call=_lr_call("ref:chr1:500", 500, ("k2",)),
+        breakpoint=500, tsd="", placement=Placement.UNPLACED,
+        consensus_length=0, insert_length=0, families=("synTE",),
+        split_from="", te_sequence="",
+    )  # fmt: skip
+    write_sites(paths["sites"], [site], read_type=ReadType.HIFI,
+                reference_id=sites_ref, consensus_engine="spoa")  # fmt: skip
+    bam = tmp_path / "x.lr.bam"
+    header = pysam.AlignmentHeader.from_dict(
+        {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 1000}]}
+    )
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as fh:
+        seg = pysam.AlignedSegment(header)
+        seg.query_name, seg.query_sequence = "r1", "A" * 600
+        seg.reference_id, seg.reference_start, seg.mapping_quality = 0, 200, 60
+        seg.cigartuples = [(0, 600)]  # 200..800 crosses [400, 600]
+        fh.write(seg)
+    pysam.index(str(bam))
+    if sidecar_ref is not None:
+        _write_sidecar(bam, sidecar_ref, "hifi")
+    return ["--sites", str(paths["sites"]), "--clusters", str(paths["clusters"]),
+            "--signatures", str(paths["sigs"]), "--bam", str(bam)]  # fmt: skip
+
+
+def test_lr_genotype_on_hand_written_tables(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    out = tmp_path / "o"
+    # min-depth 2: alt 1 (r9) + ref 1 (r1) = depth 2, AF 0.5 -> heterozygous.
+    assert main(["lr-genotype", "--sample", "S", "-o", str(out), "--min-depth",
+                 "2", *_genotype_tables(tmp_path, sidecar_ref="ref")]) == 0  # fmt: skip
+    meta, genotypes = read_genotypes(out / "S.genotypes.tsv.gz")
+    (g,) = list(genotypes)
+    assert (meta["consensus_engine"], meta["reference_id"]) == ("spoa", "ref")
+    assert (g.site.site_id, g.alt_reads, g.ref_reads, g.allele_fraction,
+            g.genotype) == ("ref:chr1:500", 1, 1, 0.5, "heterozygous")  # fmt: skip
+    row = _timing(out)[0]
+    assert (row["stage"], row["status"], row["records_in"], row["records_out"]) == (
+        "lr-genotype", "ok", "1", "1")  # fmt: skip
+    assert "genotypes by class: heterozygous 1" in caplog.text
+    assert "sidecar" in caplog.text and "matches" in caplog.text
+
+
+def test_lr_genotype_refuses_existing_output(tmp_path: Path) -> None:
+    out = tmp_path / "o"
+    out.mkdir()
+    (out / "S.genotypes.tsv.gz").write_bytes(b"old")
+    args = ["lr-genotype", "--sample", "S", "-o", str(out), *_genotype_tables(tmp_path)]
+    assert main(args) == 1
+    assert (out / "S.genotypes.tsv.gz").read_bytes() == b"old"
+    assert _timing(out)[0]["status"] == "FileExistsError"
+
+
+def test_lr_genotype_rejects_mismatched_reference_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    args = _genotype_tables(tmp_path, sites_ref="other")
+    assert main(["lr-genotype", "--sample", "S", "-o", str(tmp_path / "o"), *args]) == 1
+    assert "differs between inputs" in caplog.text
+    assert not (tmp_path / "o" / "S.genotypes.tsv.gz").exists()
+
+
+def test_lr_genotype_rejects_sidecar_mismatch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    args = _genotype_tables(tmp_path, sidecar_ref="other")
+    assert main(["lr-genotype", "--sample", "S", "-o", str(tmp_path / "o"), *args]) == 1
+    assert "recorded by lr-align" in caplog.text
+    # lr-genotype has no --reference-id: the value comes from the sites table.
+    assert "--reference-id" not in caplog.text
+    assert f"reference_id 'ref' from {tmp_path / 'in.sites.tsv.gz'}" in caplog.text
+    assert not (tmp_path / "o" / "S.genotypes.tsv.gz").exists()
+
+
+@pytest.mark.parametrize(
+    "option",
+    [["--error-rate", "0"], ["--error-rate", "0.15"], ["--somatic-af", "0.5"],
+     ["--somatic-af", "0.01"], ["--min-depth", "0"], ["--min-mapq", "-1"]],
+)  # fmt: skip
+def test_lr_genotype_rejects_bad_params(
+    option: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Refused before any input is read.
+    def no_read(path):
+        raise AssertionError("an input was read")
+
+    monkeypatch.setattr(lr_cli, "read_sites", no_read)
+    out = tmp_path / "o"
+    args = ["lr-genotype", "--sample", "S", "-o", str(out),
+            *_genotype_tables(tmp_path), *option]  # fmt: skip
+    assert main(args) == 1
+    assert sorted(p.name for p in out.iterdir()) == ["timing.tsv"]
+    assert _timing(out)[0]["status"] == "ValueError"
+
+
+def test_lr_genotype_cram_without_genome_is_refused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    args = _genotype_tables(tmp_path)
+    cram = tmp_path / "x.lr.cram"
+    cram.write_bytes(b"not read")
+    args[args.index("--bam") + 1] = str(cram)
+    out = tmp_path / "o"
+    assert main(["lr-genotype", "--sample", "S", "-o", str(out), *args]) == 1
+    assert "CRAM input needs --genome" in caplog.text
+    assert not (out / "S.genotypes.tsv.gz").exists()
+
+
+def test_lr_genotype_help_options(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["lr-genotype", "--help"]) == 0
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "--somatic-af" in flat and "--somatic-max" not in flat
+    # argparse may wrap after the hyphen of "lr-".
+    assert "lr-signatures --min-mapq" in flat.replace("lr- ", "lr-")
+
+
+@pytest.mark.parametrize("which", [1, 3, 5, 7])
+def test_lr_genotype_missing_input_is_an_error(tmp_path: Path, which: int) -> None:
+    args = _genotype_tables(tmp_path)
+    args[which] = str(tmp_path / "nope")
+    out = tmp_path / "o"
+    assert main(["lr-genotype", "--sample", "S", "-o", str(out), *args]) == 1
     assert _timing(out)[0]["status"] == "FileNotFoundError"
 
 
