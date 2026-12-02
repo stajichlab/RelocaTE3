@@ -25,9 +25,11 @@ Each stage reads the previous stage's file and writes one file into
   outputs and their ``.partial`` files are checked for before any work.
   The FASTA is written first and the table last (it marks completion); a
   failed table write removes the FASTA. With ``--ref-te-annotation``,
-  clip-only and one-sided sites within the merge window of a same-family
-  annotated copy boundary get the filter ``ref_te_boundary`` (place.py
-  rule 19, applied before dedup so a flagged site never wins it), and the annotation's name and sha256 go into the sites
+  sites of clip-only calls inside a same-family annotated copy or within
+  the merge window of its start or end get the filter ``ref_te_boundary``
+  (place.py rule 19, applied before dedup so a flagged site never wins
+  it; spanning calls are never flagged), and the annotation's name and
+  sha256 go into the sites
   metadata (``ref_te_annotation``, ``ref_te_annotation_sha256``).
 - ``lr-genotype``: sites + clusters + signatures + BAM/CRAM ->
   ``<sample>.genotypes.tsv.gz`` (alt and ref reads, allele fraction with a
@@ -1215,9 +1217,10 @@ def _menu_lr_place(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--ref-te-annotation", default=None, metavar="PATH",
                         help="Reference TE annotation (RepeatMasker .out, "
                         "RepeatMasker GFF3 or BED, plain or gzipped): "
-                        "clip-only and one-sided sites within the merge "
-                        "window of a same-family copy start or end get the "
-                        "filter ref_te_boundary")  # fmt: skip
+                        "sites of clip-only calls inside a same-family copy "
+                        "or within the merge window of its start or end get "
+                        "the filter ref_te_boundary (spanning calls are never "
+                        "flagged)")  # fmt: skip
     parser.add_argument("--ref-te-annotation-format", choices=FORMATS,
                         default=None,
                         help="Annotation format (default: from the extension "

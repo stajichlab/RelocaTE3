@@ -251,7 +251,9 @@ class FilterReason(str, Enum):
     LOW_TE_FRACTION = "low_te_fraction"
     DUPLICATE = "duplicate"  # set at placement (lr-sites), never by lr-call
     # Set by lr-place --ref-te-annotation before dedup (a flagged site is
-    # not PASS, so never also DUPLICATE), never by lr-call.
+    # not PASS, so never also DUPLICATE), never by lr-call: a clip-only
+    # call inside or at the boundary of a same-family reference copy
+    # (place.py rule 19).
     REF_TE_BOUNDARY = "ref_te_boundary"
 
     def __str__(self) -> str:

@@ -181,19 +181,26 @@ Reference TE boundaries (``lr-place --ref-te-annotation``):
 
 19. :func:`flag_ref_te_boundary`, run by :func:`place_calls` when given
     ``ref_copies`` (``lr-place --ref-te-annotation``) after the sites are
-    numbered and before dedup (rule 14), so a clip-only site at a copy
-    boundary never removes a nearby spanning site of the same insertion
-    as its duplicate: a site whose placement
-    is ``ONE_SIDED`` or whose call tier is ``CLIP_ONLY`` gets
+    numbered and before dedup (rule 14), so a clip-only site in a reference
+    copy never removes a nearby spanning site of the same insertion as its
+    duplicate: a site whose call tier is not ``SPANNING`` (``CLIP_ONLY``,
+    whatever its placement, ``ONE_SIDED`` included) gets
     ``FilterReason.REF_TE_BOUNDARY`` appended to its call's filters (once;
-    after any filter already there) when its breakpoint lies within ``window`` bp
-    (inclusive) of the start or the end (0-based start, exclusive end) of
-    an annotated reference copy on the same ``sequence_id`` whose family
-    equals the site's family (the first of ``families``, else the call
-    family). ``window`` is the merge window (the read type's cluster
-    window unless ``--merge-window``). Spanning sites are never flagged;
-    PASS and filtered sites alike are checked. Such calls are reads
-    clipped at a reference copy's end (a reference TE, not an insertion).
+    after any filter already there) when its breakpoint lies inside
+    (0-based start, exclusive end) or within ``window`` bp (inclusive) of
+    the start or the end of an annotated reference copy on the same
+    ``sequence_id`` whose family equals the site's family (the first of
+    ``families``, else the call family); i.e. in ``[start - window, end +
+    window]`` of some such copy (overlapping copies allowed). ``window``
+    is the merge window (the read type's cluster window unless
+    ``--merge-window``). Sites of spanning-tier calls are never flagged;
+    PASS and filtered sites alike are checked. The filter name
+    ``ref_te_boundary`` covers "inside or at the boundary of a same-family
+    reference copy": such calls are reads clipped at a reference copy's
+    end, or reads of a non-reference copy aligned onto the reference copy
+    and clipped where the two differ (a reference TE, not an insertion;
+    L5b gate, 2026-12-02: all 6 false clip-only calls on the L4
+    short-read panel were 113-363 bp inside a same-family copy).
 
 Consensus runs in :func:`consensuses`: in this process for one thread,
 else in a pool of ``threads`` worker processes; the sites do not depend on
@@ -210,7 +217,7 @@ import os
 import re
 import shutil
 import tempfile
-from bisect import bisect_left
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
@@ -891,42 +898,52 @@ def dedup_sites(sites: Sequence[Site], merge_window: int) -> list[Site]:
 def flag_ref_te_boundary(
     sites: Sequence[Site], copies: Iterable[RefCopy], window: int
 ) -> list[Site]:
-    """Flag clip-only and one-sided sites at a same-family copy boundary (rule 19).
+    """Flag clip-only sites inside or at a same-family copy boundary (rule 19).
+
+    A site of a non-spanning call is flagged when its breakpoint is inside
+    a same-family copy ``[start, end)`` or within ``window`` bp (inclusive)
+    of its start or end, i.e. in ``[start - window, end + window]``.
 
     Args:
         sites: Sites, in any order.
-        copies: Annotated reference TE copies.
+        copies: Annotated reference TE copies (may overlap).
         window: Largest distance (bp, inclusive) from a copy start or end.
 
     Returns:
         ``sites`` in the same order; each flagged site's call has
-        ``FilterReason.REF_TE_BOUNDARY`` appended to its filters.
+        ``FilterReason.REF_TE_BOUNDARY`` appended to its filters (once).
 
     Raises:
         ValueError: If ``window`` is negative.
     """
     if window < 0:
         raise ValueError(f"window must be at least 0, got {window}")
-    bounds: dict[tuple[str, str], list[int]] = {}
+    spans: dict[tuple[str, str], list[tuple[int, int]]] = {}
     for c in copies:
-        bounds.setdefault((c.sequence_id, c.family), []).extend((c.start, c.end))
-    for positions in bounds.values():
-        positions.sort()
+        spans.setdefault((c.sequence_id, c.family), []).append((c.start, c.end))
+    # Per key: copy starts in order and the running max end over them, so a
+    # site is near or inside some copy iff, among the copies starting at or
+    # before bp + window, the largest end is at least bp - window.
+    index: dict[tuple[str, str], tuple[list[int], list[int]]] = {}
+    for key, ivs in spans.items():
+        ivs.sort()
+        max_end: list[int] = []
+        for _, end in ivs:
+            max_end.append(max(end, max_end[-1]) if max_end else end)
+        index[key] = ([start for start, _ in ivs], max_end)
     out = list(sites)
     for i, s in enumerate(out):
-        if (
-            s.placement is not Placement.ONE_SIDED
-            and s.call.tier is not CallTier.CLIP_ONLY
-        ):
+        if s.call.tier is CallTier.SPANNING:
             continue
         if FilterReason.REF_TE_BOUNDARY in s.call.filters:
             continue
         family = s.families[0] if s.families else s.call.family
-        positions = bounds.get((s.call.locus.sequence_id, family))
-        if not positions:
+        found = index.get((s.call.locus.sequence_id, family))
+        if found is None:
             continue
-        k = bisect_left(positions, s.breakpoint - window)
-        if k < len(positions) and positions[k] <= s.breakpoint + window:
+        starts, max_end = found
+        k = bisect_right(starts, s.breakpoint + window)
+        if k and max_end[k - 1] >= s.breakpoint - window:
             call = s.call
             out[i] = replace(s, call=replace(
                 call, filters=(*call.filters, FilterReason.REF_TE_BOUNDARY)))  # fmt: skip
@@ -1129,9 +1146,9 @@ def place_calls(
             and 18), ``clip_family_mismatch`` (rule 18),
             ``composite_split`` (calls split, rule 13) and ``duplicate``
             (sites marked by rule 14).
-        ref_copies: Annotated reference TE copies; if given, sites at a
-            same-family copy boundary are flagged (rule 19, window
-            ``merge_window``) before dedup. None: no flag.
+        ref_copies: Annotated reference TE copies; if given, clip-only
+            sites inside or at a same-family copy boundary are flagged
+            (rule 19, window ``merge_window``) before dedup. None: no flag.
 
     Returns:
         One site per call (one per part for a split call), ordered by

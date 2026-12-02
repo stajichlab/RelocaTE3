@@ -1112,17 +1112,63 @@ def test_ref_te_boundary_family_is_first_of_families() -> None:
 
 def test_ref_te_boundary_window_is_inclusive() -> None:
     # 2050 is 50 bp from 2000 (flagged); 2060 is 60 (not); 940 is 60 bp
-    # before 1000 (not); 1060 is 60 bp from 1000 and 940 from 2000 (not).
+    # before 1000 (not); 950 is 50 bp before 1000 (flagged); 2000, the
+    # exclusive end itself, is 0 bp from it (flagged, also with window 0).
     sites = [_bsite("a", 2050), _bsite("b", 2060), _bsite("c", 940),
-             _bsite("d", 1060)]  # fmt: skip
-    assert _flagged(flag_ref_te_boundary(sites, [COPY], 50)) == ["a"]
+             _bsite("d", 950), _bsite("e", 2000)]  # fmt: skip
+    assert _flagged(flag_ref_te_boundary(sites, [COPY], 50)) == ["a", "d", "e"]
+    assert _flagged(flag_ref_te_boundary(sites, [COPY], 0)) == ["e"]
 
 
-def test_ref_te_boundary_one_sided_spanning_tier_is_flagged() -> None:
-    # The rule is ONE_SIDED placement OR clip-only tier (lr-place makes
-    # ONE_SIDED sites only from clip-only calls).
-    site = _bsite("a", 1010, tier=CallTier.SPANNING, placement=Placement.ONE_SIDED)
+def test_ref_te_boundary_clip_only_inside_same_family_copy_is_flagged() -> None:
+    # 1300 is 300 bp inside [1000, 2000), far beyond the window from either
+    # end: reads of a non-reference copy clipped where it differs from the
+    # reference copy (L5b gate, 2026-12-02).
+    site = _bsite("a", 1300)
     assert _flagged(flag_ref_te_boundary([site], [COPY], 50)) == ["a"]
+    assert _flagged(flag_ref_te_boundary([site], [COPY], 0)) == ["a"]
+    # The copy start is inside; a ONE_SIDED placement of a clip-only call too.
+    one = _bsite("b", 1000, placement=Placement.ONE_SIDED)
+    assert _flagged(flag_ref_te_boundary([one], [COPY], 0)) == ["b"]
+
+
+def test_ref_te_boundary_inside_other_family_copy_not_flagged() -> None:
+    site = _bsite("a", 1300, family="Copia1")
+    assert flag_ref_te_boundary([site], [COPY], 50) == [site]
+
+
+def test_ref_te_boundary_spanning_tier_inside_copy_not_flagged() -> None:
+    site = _bsite("a", 1300, tier=CallTier.SPANNING)
+    assert flag_ref_te_boundary([site], [COPY], 50) == [site]
+
+
+def test_ref_te_boundary_one_sided_spanning_tier_not_flagged() -> None:
+    # Only the call tier decides: a spanning-tier call is never flagged,
+    # whatever its placement (lr-place makes ONE_SIDED sites only from
+    # clip-only calls).
+    site = _bsite("a", 1010, tier=CallTier.SPANNING, placement=Placement.ONE_SIDED)
+    assert flag_ref_te_boundary([site], [COPY], 50) == [site]
+
+
+def test_ref_te_boundary_inside_overlapping_copies_flagged_once() -> None:
+    # 1500 is inside COPY (Gypsy1) and inside an overlapping Copia1 copy.
+    copies = [RefCopy("c2", "Chr3", 1200, 2500, "Copia1", "Copia1", "+"), COPY]
+    (out,) = flag_ref_te_boundary([_bsite("a", 1500)], copies, 50)
+    assert out.call.filters == (FilterReason.REF_TE_BOUNDARY,)
+    # Two overlapping same-family copies: still one filter.
+    twin = RefCopy("c3", "Chr3", 1400, 1600, "Gypsy1", "Gypsy1", "+")
+    (out,) = flag_ref_te_boundary([_bsite("a", 1500)], [COPY, twin], 50)
+    assert out.call.filters == (FilterReason.REF_TE_BOUNDARY,)
+
+
+def test_ref_te_boundary_inside_long_copy_behind_short_one() -> None:
+    # A long copy [0, 10000) and a short later one [100, 200): the copy
+    # starting nearest before 5000 ends at 200, but 5000 is inside the long
+    # copy (a running max end, not only the nearest start, decides).
+    copies = [RefCopy("s", "Chr3", 100, 200, "Gypsy1", "Gypsy1", "+"),
+              RefCopy("l", "Chr3", 0, 10000, "Gypsy1", "Gypsy1", "+")]  # fmt: skip
+    sites = [_bsite("a", 5000), _bsite("b", 10051), _bsite("c", 10050)]
+    assert _flagged(flag_ref_te_boundary(sites, copies, 50)) == ["a", "c"]
 
 
 def test_ref_te_boundary_other_sequence_not_flagged() -> None:
@@ -1148,8 +1194,9 @@ def test_ref_te_boundary_many_copies_and_order_kept() -> None:
              _bsite("c", 3480, family="Copia1"), _bsite("d", 999)]  # fmt: skip
     out = flag_ref_te_boundary(sites, copies, 50)
     assert [s.site_id for s in out] == ["a", "b", "c", "d"]
-    # a: Gypsy1 at 3480, nearest Gypsy1 boundary 2000 -> not; c: Copia1 3480
-    # is 20 bp from 3500 -> flagged; d: 1 bp from 1000 -> flagged.
+    # a: Gypsy1 at 3480, outside [1000, 2000) and 1480 bp from 2000 -> not;
+    # c: Copia1 3480 is inside [3000, 3500) -> flagged; d: 1 bp from 1000
+    # -> flagged.
     assert _flagged(out) == ["b", "c", "d"]
 
 
