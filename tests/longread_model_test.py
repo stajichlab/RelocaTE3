@@ -94,7 +94,7 @@ def test_tier_and_reason_text() -> None:
     assert str(CallTier.SPANNING) == "spanning"
     assert [r.value for r in FilterReason] == [
         "no_te_hit", "few_te_reads", "family_discordant", "low_support",
-        "low_te_fraction", "duplicate",
+        "low_te_fraction", "duplicate", "ref_te_boundary",
     ]  # fmt: skip
 
 

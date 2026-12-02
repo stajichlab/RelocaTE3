@@ -188,10 +188,11 @@ scratchpad/
 work/
 .nf-test/
 
-# Small, short-read and genotype long-read test panels: symlinks to the simulate_data build (docs/long-read-test-panel.md)
+# Small, short-read, genotype and absence long-read test panels: symlinks to the simulate_data build (docs/long-read-test-panel.md)
 /tests/data/longread_small
 /tests/data/longread_short
 /tests/data/longread_genotype
+/tests/data/longread_absence
 
 # Long-read L2 gate run outputs (validation/longread_l2/run_gate.slurm)
 /validation/longread_l2/output/
@@ -204,3 +205,5 @@ work/
 
 # Long-read L5 gate run outputs (validation/longread_l5/run_gate.slurm)
 /validation/longread_l5/output/
+# Long-read L5b gate run outputs (validation/longread_l5b/run_gate.slurm)
+/validation/longread_l5b/output/

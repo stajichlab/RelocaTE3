@@ -116,7 +116,9 @@ TE pieces is a reference copy):
     ``consensus_length`` the full consensus and ``split_from`` the call
     id; the call is counted once as ``composite_split``. No found gap: one
     site by rules 6 and 10 (a nested insert when its families differ).
-14. Duplicates (:func:`dedup_sites`, run last, after splitting): PASS
+14. Duplicates (:func:`dedup_sites`, run last, after splitting and after
+    rule 19 when copies are given, so a site flagged ``ref_te_boundary``
+    is no longer PASS and cannot win): PASS
     sites on the same ``(reference_id, sequence_id)`` with the same family
     (the first of ``families``, else the call family) are visited in
     ``(breakpoint, site_id)`` order; a site within ``merge_window`` bp
@@ -175,6 +177,31 @@ whole):
     aligned -> ``UNPLACED`` (``junction_unaligned`` when a side had a
     consensus).
 
+Reference TE boundaries (``lr-place --ref-te-annotation``):
+
+19. :func:`flag_ref_te_boundary`, run by :func:`place_calls` when given
+    ``ref_copies`` (``lr-place --ref-te-annotation``) after the sites are
+    numbered and before dedup (rule 14), so a clip-only site in a reference
+    copy never removes a nearby spanning site of the same insertion as its
+    duplicate: a site whose call tier is not ``SPANNING`` (``CLIP_ONLY``,
+    whatever its placement, ``ONE_SIDED`` included) gets
+    ``FilterReason.REF_TE_BOUNDARY`` appended to its call's filters (once;
+    after any filter already there) when its breakpoint lies inside
+    (0-based start, exclusive end) or within ``window`` bp (inclusive) of
+    the start or the end of an annotated reference copy on the same
+    ``sequence_id`` whose family equals the site's family (the first of
+    ``families``, else the call family); i.e. in ``[start - window, end +
+    window]`` of some such copy (overlapping copies allowed). ``window``
+    is the merge window (the read type's cluster window unless
+    ``--merge-window``). Sites of spanning-tier calls are never flagged;
+    PASS and filtered sites alike are checked. The filter name
+    ``ref_te_boundary`` covers "inside or at the boundary of a same-family
+    reference copy": such calls are reads clipped at a reference copy's
+    end, or reads of a non-reference copy aligned onto the reference copy
+    and clipped where the two differ (a reference TE, not an insertion;
+    L5b gate, 2026-12-02: all 6 false clip-only calls on the L4
+    short-read panel were 113-363 bp inside a same-family copy).
+
 Consensus runs in :func:`consensuses`: in this process for one thread,
 else in a pool of ``threads`` worker processes; the sites do not depend on
 ``threads``, but peak memory grows with it (each spoa/abPOA worker holds its
@@ -190,6 +217,7 @@ import os
 import re
 import shutil
 import tempfile
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
@@ -206,6 +234,7 @@ from RelocaTE3.longread.model import (
     NO_HIT, Call, CallTier, ClipSide, Cluster, FilterReason, Placement,
     Signature, SignatureKind, Site, TeHit,
 )  # fmt: skip
+from RelocaTE3.longread.refte import RefCopy
 
 FLANK = 200  # equals SignatureParams().flank
 JUNCTION_INSERT = 100
@@ -866,6 +895,61 @@ def dedup_sites(sites: Sequence[Site], merge_window: int) -> list[Site]:
     return out
 
 
+def flag_ref_te_boundary(
+    sites: Sequence[Site], copies: Iterable[RefCopy], window: int
+) -> list[Site]:
+    """Flag clip-only sites inside or at a same-family copy boundary (rule 19).
+
+    A site of a non-spanning call is flagged when its breakpoint is inside
+    a same-family copy ``[start, end)`` or within ``window`` bp (inclusive)
+    of its start or end, i.e. in ``[start - window, end + window]``.
+
+    Args:
+        sites: Sites, in any order.
+        copies: Annotated reference TE copies (may overlap).
+        window: Largest distance (bp, inclusive) from a copy start or end.
+
+    Returns:
+        ``sites`` in the same order; each flagged site's call has
+        ``FilterReason.REF_TE_BOUNDARY`` appended to its filters (once).
+
+    Raises:
+        ValueError: If ``window`` is negative.
+    """
+    if window < 0:
+        raise ValueError(f"window must be at least 0, got {window}")
+    spans: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for c in copies:
+        spans.setdefault((c.sequence_id, c.family), []).append((c.start, c.end))
+    # Per key: copy starts in order and the running max end over them, so a
+    # site is near or inside some copy iff, among the copies starting at or
+    # before bp + window, the largest end is at least bp - window.
+    index: dict[tuple[str, str], tuple[list[int], list[int]]] = {}
+    for key, ivs in spans.items():
+        ivs.sort()
+        max_end: list[int] = []
+        for _, end in ivs:
+            max_end.append(max(end, max_end[-1]) if max_end else end)
+        index[key] = ([start for start, _ in ivs], max_end)
+    out = list(sites)
+    for i, s in enumerate(out):
+        if s.call.tier is CallTier.SPANNING:
+            continue
+        if FilterReason.REF_TE_BOUNDARY in s.call.filters:
+            continue
+        family = s.families[0] if s.families else s.call.family
+        found = index.get((s.call.locus.sequence_id, family))
+        if found is None:
+            continue
+        starts, max_end = found
+        k = bisect_right(starts, s.breakpoint + window)
+        if k and max_end[k - 1] >= s.breakpoint - window:
+            call = s.call
+            out[i] = replace(s, call=replace(
+                call, filters=(*call.filters, FilterReason.REF_TE_BOUNDARY)))  # fmt: skip
+    return out
+
+
 def _junction_hits(paf: Path) -> dict[str, list[JunctionHit]]:
     by_name: dict[str, list[JunctionHit]] = {}
     with paf.open() as fh:
@@ -1032,8 +1116,9 @@ def place_calls(
     workdir: Path,
     merge_window: int,
     stats: dict[str, int] | None = None,
+    ref_copies: Iterable[RefCopy] | None = None,
 ) -> list[Site]:
-    """Place every call at an exact breakpoint with its TSD (rules 7-18).
+    """Place every call at an exact breakpoint with its TSD (rules 7-19).
 
     Temporary files live in a hidden directory under ``workdir`` that is
     removed on success and on failure. minimap2 runs only when at least one
@@ -1061,10 +1146,14 @@ def place_calls(
             and 18), ``clip_family_mismatch`` (rule 18),
             ``composite_split`` (calls split, rule 13) and ``duplicate``
             (sites marked by rule 14).
+        ref_copies: Annotated reference TE copies; if given, clip-only
+            sites inside or at a same-family copy boundary are flagged
+            (rule 19, window ``merge_window``) before dedup. None: no flag.
 
     Returns:
         One site per call (one per part for a split call), ordered by
-        rule 11, duplicates marked (rule 14).
+        rule 11, boundary sites flagged (rule 19) and duplicates marked
+        (rule 14).
 
     Raises:
         FileNotFoundError: If ``genome`` or ``te_library`` is not a file or
@@ -1220,6 +1309,8 @@ def place_calls(
         n = used.get(base, 0)
         used[base] = n + 1
         out.append(replace(site, site_id=base if n == 0 else f"{base}.{n}"))
+    if ref_copies is not None:
+        out = flag_ref_te_boundary(out, ref_copies, merge_window)
     out = dedup_sites(out, merge_window)
     counts["duplicate"] = sum(FilterReason.DUPLICATE in s.call.filters for s in out)
     if stats is not None:

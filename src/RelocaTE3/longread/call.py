@@ -77,6 +77,9 @@ from RelocaTE3.longread.model import (
     SignatureKind, TeHit,
 )  # fmt: skip
 
+#: Filter reasons set by lr-place, never by lr-call.
+_PLACE_REASONS = (FilterReason.DUPLICATE, FilterReason.REF_TE_BOUNDARY)
+
 NESTED_MIN_BP = 50
 NESTED_MAX_OVERLAP = 0.10
 
@@ -352,9 +355,10 @@ def _make_call(group: list[Cluster], facts: Mapping[str, SignatureFacts],
         call_id="",
         locus=Locus(key[0], key[1], position, position, "+"),
         tier=CallTier.SPANNING if spanning else CallTier.CLIP_ONLY,
-        # DUPLICATE is set later, by lr-place (dedup_sites), never here.
+        # DUPLICATE and REF_TE_BOUNDARY are set later, by lr-place
+        # (dedup_sites, flag_ref_te_boundary), never here.
         filters=tuple(r for r in FilterReason
-                      if r is not FilterReason.DUPLICATE and checks[r]),  # fmt: skip
+                      if r not in _PLACE_REASONS and checks[r]),  # fmt: skip
         family=vote.family,
         te_strand=vote.strand,
         family_fraction=vote.family_fraction,
