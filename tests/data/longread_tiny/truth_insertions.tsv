@@ -1,0 +1,6 @@
+event_id	chrom	position	te_family	strand	tsd	tsd_length	biological_class	expected_vaf
+mPing.Chr3.14402	Chr3	14402	mPing	+	GAA	3	homozygous	1.0
+Gaijin.Chr3.26197	Chr3	26197	Gaijin	-	AGG	3	homozygous	1.0
+nDaiz.Chr3.38368	Chr3	38368	nDaiz	+	TGCTTTTC	8	heterozygous	0.5
+Retro1.Chr3.63390	Chr3	63390	Retro1	-	TGTTC	5	homozygous	1.0
+Dasheng.Chr3.76632	Chr3	76632	Dasheng	+	CAAGT	5	homozygous	1.0
