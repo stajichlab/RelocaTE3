@@ -1,9 +1,10 @@
 /*
  * RELOCATE3_LR_ABSENCE: annotated reference TE copies missing from a
- * long-read sample (run-all's lr-absence), only with params.repeatmasker.
+ * long-read sample (run-all's lr-absence), only with a long-read annotation
+ * (params.long_read_ref_te_annotation, else params.repeatmasker).
  *
  *   relocaTE3 lr-absence --sample <id> -o longread --bam <id>.lr.bam
- *       --annotation <params.repeatmasker> [--family-map <params.ref_te_family_map>]
+ *       --annotation <annotation> [--family-map <params.ref_te_family_map>]
  *       --genome <genome> [--min-depth <params.long_read_min_depth>]   (only when set)
  *
  * The read type and reference id come from the sidecar <id>.lr.meta.tsv,

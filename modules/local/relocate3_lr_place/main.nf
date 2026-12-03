@@ -6,11 +6,12 @@
  *       --clusters <id>.clusters.tsv.gz --signatures <id>.signatures.tsv.gz
  *       --genome <genome> --te-library <library>
  *       --consensus-engine <params.consensus_engine> --threads <cpus>
- *       [--ref-te-annotation <params.repeatmasker> [--family-map <params.ref_te_family_map>]]
+ *       [--ref-te-annotation <annotation> [--family-map <params.ref_te_family_map>]]
  *
  * Arguments are those run-all passes to lr-place. Optional inputs are []
- * when absent: the annotation without params.repeatmasker (no
- * ref_te_boundary flag), the family map without params.ref_te_family_map
+ * when absent: the annotation without params.long_read_ref_te_annotation
+ * or params.repeatmasker (no ref_te_boundary flag), the family map without
+ * params.ref_te_family_map
  * (passed only with an annotation, as run-all does).
  *
  * Input:  [ meta, calls, clusters, signatures ]

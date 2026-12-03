@@ -337,7 +337,7 @@ Long-read options
 
 Used only for long-read samples (sample sheet read_type ont, ont-hq, hifi or clr). Same names and defaults as relocaTE3 run-all --read-type.
 
-Long-read samples use the shared genome, te_library and repeatmasker (the reference TE annotation: it enables lr-absence and the reference-TE boundary flag, and is passed to lr-export).
+Long-read samples use the shared genome and te_library, and as reference TE annotation long_read_ref_te_annotation, else repeatmasker (it enables lr-absence and the reference-TE boundary flag, and is passed to lr-export).
 
 .. list-table::
    :header-rows: 1
@@ -347,10 +347,14 @@ Long-read samples use the shared genome, te_library and repeatmasker (the refere
      - Type
      - Default
      - Description
+   * - ``--long_read_ref_te_annotation``
+     - string
+     - (none)
+     - Reference TE annotation of long-read samples (RepeatMasker .out, GFF3 or BED), in place of --repeatmasker, which short-read samples read as RepeatMasker .out only. Pipeline-only (run-all takes it as --repeatmasker). Default: --repeatmasker.
    * - ``--ref_te_family_map``
      - string
      - (none)
-     - Annotation-name -> TE-library-family map (TSV) for the --repeatmasker annotation (run-all --family-map). Optional.
+     - Annotation-name -> TE-library-family map (TSV) for the long-read annotation (--long_read_ref_te_annotation, else --repeatmasker; run-all --family-map). Optional.
    * - ``--consensus_engine``
      - string
      - ``auto``

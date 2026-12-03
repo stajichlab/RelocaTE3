@@ -8,7 +8,8 @@
  *    parallel; LR_ABSENCE, only with an annotation, reads the alignment and
  *    runs beside the calling stages)
  *
- * With an annotation (params.repeatmasker: RepeatMasker .out, GFF3 or BED)
+ * With an annotation (params.long_read_ref_te_annotation, else
+ * params.repeatmasker: RepeatMasker .out, GFF3 or BED)
  * LR_PLACE and LR_EXPORT get it as --ref-te-annotation (+ --family-map when
  * a family map is given), LR_ABSENCE runs and its table goes to LR_EXPORT
  * as --ref-absence, as run-all does. Without one, none of that.

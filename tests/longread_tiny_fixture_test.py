@@ -77,3 +77,35 @@ def test_truth_tsd_matches_reference():
         length = int(row["tsd_length"])
         assert len(row["tsd"]) == length
         assert seq[pos - length : pos].upper() == row["tsd"].upper(), row["event_id"]
+
+
+# The full RepeatMasker annotation of the Chr3 2 Mb fixture, as GFF3: the
+# long-read annotation of the test_longread profile. The short-read
+# MSU7.Chr3_2M.fa.RepeatMasker.out lacks the deleted copy of truth_absence.tsv.
+FULL_GFF3 = ROOT / "tests" / "data" / "sim_genome" / "MSU7.Chr3_2M.RepeatMasker.gff3"
+FULL_GFF3_NOTE = FULL_GFF3.with_name(FULL_GFF3.name + ".md")
+
+
+def test_full_gff3_matches_its_provenance_note():
+    note = FULL_GFF3_NOTE.read_text()
+    digest = hashlib.sha256(FULL_GFF3.read_bytes()).hexdigest()
+    assert f"sha256 `{digest}`" in note
+    assert "make_chr3_lr_genotype" in note
+
+
+def test_full_gff3_has_the_deleted_copies_at_full_genome_coordinates():
+    copies = {}
+    for line in FULL_GFF3.read_text().splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        f = line.split("\t")
+        ident = dict(kv.split("=", 1) for kv in f[8].strip(";").split(";"))["ID"]
+        copies[ident] = (f[0], int(f[3]), int(f[4]))
+    assert len(copies) > 1000
+    with open(TINY / "truth_absence.tsv", newline="") as handle:
+        rows = list(csv.DictReader(handle, delimiter="\t"))
+    assert rows
+    for row in rows:
+        start = int(row["start"]) + SLICE_START
+        end = int(row["end"]) + SLICE_START
+        assert copies[row["copy_id"]] == (row["chrom"], start, end), row["copy_id"]

@@ -4,11 +4,11 @@
  *
  *   relocaTE3 lr-export --sample <id> -o results --genotypes <id>.genotypes.tsv.gz
  *       --target <params.target> --te-name <params.te_name> --genome <genome>
- *       [--ref-te-annotation <params.repeatmasker> [--family-map <params.ref_te_family_map>]]
+ *       [--ref-te-annotation <annotation> [--family-map <params.ref_te_family_map>]]
  *       [--ref-absence <id>.ref_absence.tsv.gz]
  *
  * Arguments are those run-all passes to lr-export. Optional inputs are []
- * when absent (no params.repeatmasker: no annotation, family map or absence
+ * when absent (no long-read annotation: no family map or absence
  * table). Writes results/<target>.<te_name>.all_nonref_insert{.txt,.gff,
  * .raw/.all/.high_conf tiers,.characTErized.{gff,txt}} and, with an absence
  * table, results/<target>.<te_name>.ref_absence.txt: the names the

@@ -308,6 +308,7 @@ def test_long_read_params_have_their_own_schema_group():
     schema = json.loads(SCHEMA.read_text())
     group = schema["$defs"]["long_read_options"]
     assert set(group["properties"]) == {
+        "long_read_ref_te_annotation",
         "ref_te_family_map",
         "consensus_engine",
         "long_read_min_depth",
@@ -325,6 +326,21 @@ def test_long_read_param_types():
     assert props["ref_te_family_map"]["exists"] is True
     assert props["long_read_min_depth"]["type"] == "integer"
     assert props["long_read_min_depth"]["minimum"] == 1
+    assert props["long_read_ref_te_annotation"]["format"] == "file-path"
+    assert props["long_read_ref_te_annotation"]["exists"] is True
+    assert "default" not in props["long_read_ref_te_annotation"]
+
+
+def test_long_read_ref_te_annotation_is_pipeline_only():
+    """Pipeline-only: run-all's long reads take the reference TE annotation
+    from --repeatmasker, which a run-all user can point at a GFF3 or BED. The
+    pipeline shares params.repeatmasker between short-read samples (whose
+    find-reference step reads RepeatMasker .out only) and long-read samples,
+    so long reads get their own, optional annotation; null = repeatmasker."""
+    assert _config_params()["long_read_ref_te_annotation"] is None
+    assert "long_read_ref_te_annotation" not in RUN_ALL_DEST
+    run_all = vars(_run_all_defaults())
+    assert not any("annotation" in dest for dest in run_all), sorted(run_all)
 
 
 # ------------------------------------------------------- sample sheet schema

@@ -682,7 +682,7 @@ nextflow_pipeline {
             assert n('RELOCATE3_ALIGN_GENOME') == 0
             assert n('RELOCATE3_COHORT') == 1
             // log.warn reaches the run log, not the captured console output
-            assert new File("${launchDir}/meta/nextflow.log").text.contains('--ref_te_family_map is used only with --repeatmasker')
+            assert new File("${launchDir}/meta/nextflow.log").text.contains('--ref_te_family_map is used only with a long-read reference TE annotation')
             def results = new File("${outputDir}/results/h/results")
             assert new File(results, 'ALL.repeat.all_nonref_insert.characTErized.txt').exists()
             assert !new File(results, 'ALL.repeat.ref_absence.txt').exists()
@@ -694,6 +694,61 @@ nextflow_pipeline {
                     def cmd = new File(work, '.command.sh').text
                     assert !cmd.contains('--ref-te-annotation') && !cmd.contains('--family-map') && !cmd.contains('--ref-absence') : f[3]
                 }
+            }
+        }
+    }
+
+    // --long_read_ref_te_annotation replaces --repeatmasker for long-read
+    // samples only (short-read find-reference reads RepeatMasker .out only);
+    // the family map goes with whichever annotation long reads use.
+    [
+        [label: 'with --repeatmasker', repeatmasker: true],
+        [label: 'without --repeatmasker', repeatmasker: false],
+    ].each { c ->
+        test("--long_read_ref_te_annotation is the long-read annotation, ${c.label}") {
+            tag "read_type"
+            options "-stub"
+
+            when {
+                def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+                def sheet = new File("${outputDir}/samplesheet_longread.csv")
+                sheet.parentFile.mkdirs()
+                sheet.text = "sample,fastq_1,fastq_2,read_type\n" +
+                    "h,${reads}_1.fq.gz,,hifi\n" +
+                    "s,${reads}_1.fq.gz,${reads}_2.fq.gz,short\n"
+                params {
+                    input                       = sheet.absolutePath
+                    outdir                      = "${outputDir}/results"
+                    long_read_ref_te_annotation = "${baseDir}/tests/data/longread_tiny/annotation.gff3"
+                    ref_te_family_map           = "${baseDir}/tests/data/longread_tiny/README.md"
+                }
+                if (!c.repeatmasker) {
+                    params.repeatmasker = null
+                }
+            }
+
+            then {
+                def n = { String p -> workflow.trace.tasks().count { t -> t.name.tokenize(' ')[0].tokenize(':')[-1] == p } }
+                assert workflow.success
+                assert n('RELOCATE3_LR_ABSENCE') == 1
+                assert !new File("${launchDir}/meta/nextflow.log").text.contains('--ref_te_family_map is used only')
+                // simple process name -> names staged in its task directory
+                // (stubs do not show every argument; the staged inputs do)
+                def staged = [:]
+                new File("${launchDir}/meta/trace.csv").readLines().drop(1).each { line ->
+                    def f = line.split('\t')
+                    def (dir, prefix) = f[1].tokenize('/')
+                    def work = new File("${launchDir}/work/${dir}").listFiles().find { d -> d.name.startsWith(prefix) }
+                    staged[f[3].tokenize(' ')[0].tokenize(':')[-1]] = work.list().toList()
+                }
+                ['RELOCATE3_LR_PLACE', 'RELOCATE3_LR_ABSENCE', 'RELOCATE3_LR_EXPORT'].each { p ->
+                    assert staged[p].contains('annotation.gff3') : p
+                    assert staged[p].contains('README.md') : p
+                    assert !staged[p].contains('MSU7.Chr3_2M.fa.RepeatMasker.out') : p
+                }
+                assert staged['RELOCATE3_FIND_INSERTIONS'].contains('MSU7.Chr3_2M.fa.RepeatMasker.out') == c.repeatmasker
+                assert !staged['RELOCATE3_FIND_INSERTIONS'].contains('annotation.gff3')
+                assert new File("${outputDir}/results/h/results/ALL.repeat.ref_absence.txt").exists()
             }
         }
     }

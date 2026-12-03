@@ -80,10 +80,14 @@ workflow RELOCATE3 {
     ch_versions = ch_versions.mix(ONE_SAMPLE.out.versions)
 
     // Long reads: [ meta, [ FASTQs ] or [], BAM/CRAM or [], its index or [] ].
-    // The reference TE annotation is params.repeatmasker (the long-read code
-    // also reads GFF3/BED, by extension); the family map is used only with it.
-    if (params.ref_te_family_map && !params.repeatmasker) {
-        log.warn("--ref_te_family_map is used only with --repeatmasker (the reference TE annotation); ignored")
+    // The reference TE annotation is params.long_read_ref_te_annotation, else
+    // params.repeatmasker (the long-read code reads RepeatMasker .out, GFF3
+    // or BED, by extension; short-read samples read repeatmasker as .out
+    // only, hence the separate parameter); the family map goes with it.
+    def lr_annotation_param = params.long_read_ref_te_annotation ?: params.repeatmasker
+    def lr_annotation = lr_annotation_param ? file(lr_annotation_param, checkIfExists: true) : []
+    if (params.ref_te_family_map && !lr_annotation_param) {
+        log.warn("--ref_te_family_map is used only with a long-read reference TE annotation (--long_read_ref_te_annotation or --repeatmasker); ignored")
     }
     LONG_READ_SAMPLE(
         ch_by_type.long_read
@@ -92,8 +96,8 @@ workflow RELOCATE3 {
             },
         PREPARE_GENOME.out.genome_with_index,
         te_library,
-        repeatmasker,
-        params.repeatmasker && params.ref_te_family_map ? file(params.ref_te_family_map, checkIfExists: true) : []
+        lr_annotation,
+        lr_annotation_param && params.ref_te_family_map ? file(params.ref_te_family_map, checkIfExists: true) : []
     )
     ch_versions = ch_versions.mix(LONG_READ_SAMPLE.out.versions)
 
