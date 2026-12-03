@@ -1331,7 +1331,9 @@ def cmd_annotate_ref(args: argparse.Namespace) -> int:
 # run-all options by read type (argparse dests). Every run-all option is in
 # exactly one set (tests/run_all_read_type_test.py). A value other than the
 # option's default counts as given; an option of the other read type is
-# refused before any work (proposal decision 6).
+# refused before any work (proposal decision 6). An option given at its
+# default value (e.g. --mismatch 2, --consensus-engine auto) cannot be told
+# from one not given, so it is accepted with either read type.
 SHARED_DESTS = frozenset({
     "left", "te_library", "genome_fasta", "name", "outdir", "threads",
     "target", "te_name", "repeatmasker", "read_type",
@@ -1366,11 +1368,18 @@ def _given(args: argparse.Namespace, dests, defaults) -> list[str]:
     ]
 
 
-def _refuse_other_read_type(read_type: str, short: list[str], long_: list[str]) -> None:
+def _refuse_other_read_type(
+    read_type: str, short: list[str], long_: list[str], where: str | None = None
+) -> None:
+    """Refuse the given options of the other read type.
+
+    ``where`` names the long read type(s) in the message (default
+    ``--read-type <read_type>``; run-batch passes its rows' read types).
+    """
     if read_type != "short" and short:
         raise ValueError(
-            f"short-read options are not used with --read-type {read_type}: "
-            f"{', '.join(short)}"
+            f"short-read options are not used with "
+            f"{where or f'--read-type {read_type}'}: {', '.join(short)}"
         )
     if read_type == "short" and long_:
         raise ValueError(
@@ -1406,6 +1415,32 @@ def _check_run_all_read_type(args: argparse.Namespace) -> None:
         )
     if getattr(args, "family_map", None) and not args.repeatmasker:
         raise ValueError("run-all: --family-map needs --repeatmasker")
+    _check_long_read_options(args)
+
+
+def _check_long_read_options(args: argparse.Namespace) -> None:
+    """Check the long-read option values before any stage runs.
+
+    ``--min-depth`` at least 1; ``--family-map`` and ``--bam`` exist; the
+    ``--bam`` has its index next to it (as lr-align requires).
+    """
+    min_depth = getattr(args, "min_depth", None)
+    if min_depth is not None and min_depth < 1:
+        raise ValueError(f"--min-depth must be at least 1, got {min_depth}")
+    family_map = getattr(args, "family_map", None)
+    if family_map and not Path(family_map).is_file():
+        raise ValueError(f"--family-map not found: {family_map}")
+    bam = getattr(args, "bam", None)
+    if bam:
+        from RelocaTE3.longread.align import find_index
+
+        if not Path(bam).is_file():
+            raise ValueError(f"--bam not found: {bam}")
+        if find_index(Path(bam)) is None:
+            raise ValueError(
+                f"--bam {bam} has no index next to it (.bai or .csi for a BAM, "
+                ".crai for a CRAM); run samtools index"
+            )
 
 
 def cmd_run_all(args: argparse.Namespace) -> int:
@@ -1598,6 +1633,11 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
 
     if bool(args.samples) == bool(args.fq_dir):
         raise ValueError("give exactly one of --samples or --fq-dir")
+    if args.fq_dir and args.read_type != "short":
+        raise ValueError(
+            f"run-batch --read-type {args.read_type}: --fq-dir finds paired "
+            "short reads; use --samples (a read_type column per row)"
+        )
 
     samples = (
         read_sample_sheet(args.samples)
@@ -1611,18 +1651,29 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     def _is_long(sample) -> bool:
         return _read_type(sample) != "short"
 
+    for sample in samples:
+        if _is_long(sample) and sample.r2:
+            raise ValueError(
+                f"sample '{sample.name}': r2_fq given, but read type "
+                f"{_read_type(sample)} takes its long reads in r1_fq only"
+            )
+
     # The global flags apply to the rows of their read type; refuse only the
     # ones no row can use (a long-read row never sees a short-read flag).
     defaults = _option_defaults(_menu_run_batch)
+    long_types = list(dict.fromkeys(_read_type(s) for s in samples if _is_long(s)))
     _refuse_other_read_type(
-        "short" if not any(map(_is_long, samples)) else "long-read",
+        long_types[0] if long_types else "short",
         (
             []
             if not all(map(_is_long, samples))
             else _given(args, SHORT_ONLY_DESTS, defaults)
         ),
         _given(args, LONG_ONLY_DESTS, defaults),
+        where=f"read type{'s' if len(long_types) > 1 else ''} " + ", ".join(long_types),
     )
+    if long_types:
+        _check_long_read_options(args)
 
     root = Path(args.outdir)
     root.mkdir(parents=True, exist_ok=True)
@@ -1734,6 +1785,12 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
         # Long-read samples are always genotyped; short-read ones only with
         # --genotype/--genotype-bam.
         failed = {name for name, _ in failures}
+        short_left_out = sum(not _is_long(s) for s in samples)
+        if not genotyping and short_left_out and long_types:
+            logger.info(
+                "run-batch: cohort: %d short-read samples not genotyped, left out",
+                short_left_out,
+            )
         cohort = [
             s.name
             for s in samples

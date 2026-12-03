@@ -10,7 +10,8 @@ Sheet columns follow the schema documented for the planned Nextflow work in
 ``te_library`` / ``reference_genome`` / ``repeatmasker`` overrides -- so a sheet
 written for one entry point works for the other. An optional ``read_type``
 column (one of :data:`READ_TYPES`; empty means run-batch's ``--read-type``)
-sends a row through the long-read path; sheets without it are unchanged.
+sends a row through the long-read path (no ``r2_fq`` then); sheets without
+it are unchanged.
 """
 
 from __future__ import annotations
@@ -176,6 +177,11 @@ def read_sample_sheet(path: str | Path) -> list[Sample]:
             raise ValueError(
                 f"sample '{name}': read_type '{read_type}' is not one of "
                 f"{', '.join(READ_TYPES)}"
+            )
+        if read_type not in (None, "short") and row.get("r2"):
+            raise ValueError(
+                f"sample sheet {path}: sample '{name}': r2_fq given, but read "
+                f"type {read_type} takes its long reads in r1_fq only"
             )
         samples.append(
             Sample(

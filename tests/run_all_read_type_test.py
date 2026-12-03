@@ -344,3 +344,370 @@ def test_run_batch_one_long_read_row_end_to_end(
     assert (out / "S" / "longread" / "S.genotypes.tsv.gz").is_file()
     # long-read samples are always genotyped, so the batch writes the cohort
     assert (out / "cohort").is_dir() and any((out / "cohort").iterdir())
+
+
+# --- review fixes: up-front long-read checks -----------------------------------
+
+
+@pytest.mark.parametrize("depth", ["0", "-2"])
+def test_long_min_depth_below_one_rejected(tmp_path: Path, caplog, depth: str) -> None:
+    assert _run_all(tmp_path, "--read-type", "hifi", f"--min-depth={depth}") == 1
+    assert "--min-depth must be at least 1" in caplog.text
+    assert not (tmp_path / "out").exists()
+
+
+def test_long_family_map_must_exist(tmp_path: Path, caplog) -> None:
+    rm = tmp_path / "rm.bed"
+    rm.write_text("chr1\t1\t2\tx\t0\t+\n")
+    assert _run_all(tmp_path, "--read-type", "hifi", "--repeatmasker", str(rm),
+                    "--family-map", str(tmp_path / "nope.tsv")) == 1  # fmt: skip
+    assert "--family-map" in caplog.text and "nope.tsv" in caplog.text
+    assert not (tmp_path / "out").exists()
+
+
+def test_long_bam_must_exist(tmp_path: Path, caplog) -> None:
+    assert _run_all(tmp_path, "--read-type", "hifi", "--bam",
+                    str(tmp_path / "nope.bam"), reads=False) == 1  # fmt: skip
+    assert "--bam" in caplog.text and "nope.bam" in caplog.text
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("name", "index"), [("a.bam", "a.bam.bai"),
+                                             ("a.cram", "a.cram.crai")])  # fmt: skip
+def test_long_bam_needs_an_index(tmp_path: Path, caplog, monkeypatch, name: str,
+                                 index: str) -> None:  # fmt: skip
+    bam = tmp_path / name
+    bam.write_text("x")
+    assert _run_all(tmp_path, "--read-type", "hifi", "--bam", str(bam),
+                    reads=False) == 1  # fmt: skip
+    assert "has no index" in caplog.text
+    assert not (tmp_path / "out").exists()
+    (tmp_path / index).write_text("x")
+    caplog.clear()
+    seen = []
+    monkeypatch.setattr("RelocaTE3.longread.run.run_long_read_sample",
+                        lambda a: seen.append(a.bam) or 0)  # fmt: skip
+    assert _run_all(tmp_path, "--read-type", "hifi", "--bam", str(bam),
+                    reads=False) == 0  # fmt: skip
+    assert seen == [str(bam)]
+
+
+def test_long_bam_that_is_the_stage_output_refused(tmp_path: Path, caplog) -> None:
+    lrdir = tmp_path / "out" / "longread"
+    lrdir.mkdir(parents=True)
+    bam = lrdir / "S.lr.bam"
+    bam.write_text("x")
+    Path(f"{bam}.bai").write_text("x")
+    assert _run_all(tmp_path, "--read-type", "hifi", "--bam", str(bam),
+                    reads=False) == 1  # fmt: skip
+    assert "is lr-align's own output" in caplog.text
+    assert bam.read_text() == "x"
+
+
+def _plan(tmp_path: Path, *extra: str):
+    from RelocaTE3.longread import run as lr_run
+
+    args = cli.build_parser().parse_args(
+        [
+            "run-all",
+            "--read-type",
+            "hifi",
+            "-T",
+            "te.fa",
+            "-g",
+            "g.fa",
+            "-n",
+            "S",
+            "-o",
+            str(tmp_path / "out"),
+            *extra,
+        ]  # fmt: skip
+    )
+    return {st.label: st for st in lr_run.plan_stages(args)}
+
+
+@pytest.mark.parametrize(("bam", "aln"), [("x.bam", "S.lr.bam"),
+                                          ("x.CRAM", "S.lr.cram")])  # fmt: skip
+def test_lr_align_marker_is_the_sidecar(tmp_path: Path, bam: str, aln: str) -> None:
+    stages = _plan(tmp_path, "--bam", bam)
+    align = stages["lr-align"]
+    lrdir = tmp_path / "out" / "longread"
+    assert align.marker == lrdir / "S.lr.meta.tsv"
+    assert lrdir / aln in align.outputs
+    assert align.marker in align.outputs
+    assert Path(f"{lrdir / aln}.crai") in align.outputs  # either index kind
+    # the later stages read the alignment, not the sidecar
+    assert str(lrdir / aln) in stages["lr-signatures"].argv
+
+
+def test_every_stage_lists_its_outputs_and_partials(tmp_path: Path) -> None:
+    rm = tmp_path / "rm.bed"
+    stages = _plan(tmp_path, "-1", "r.fq", "--repeatmasker", str(rm))
+    lrdir, res = tmp_path / "out" / "longread", tmp_path / "out" / "results"
+    names = {label: {p.relative_to(tmp_path / "out").as_posix() for p in st.outputs}
+             for label, st in stages.items()}  # fmt: skip
+    assert names["lr-align"] >= {"longread/S.lr.bam", "longread/S.lr.bam.bai",
+                                 "longread/S.lr.meta.tsv",
+                                 "longread/S.lr.meta.tsv.partial",
+                                 "longread/S.lr.partial.bam",
+                                 "longread/S.lr.partial.bam.bai"}  # fmt: skip
+    assert names["lr-place"] == {
+        "longread/S.te_insertions.fa", "longread/S.te_insertions.fa.partial",
+        "longread/S.sites.tsv.gz", "longread/S.sites.tsv.gz.partial"}  # fmt: skip
+    for label, table in (("lr-signatures", "signatures"), ("lr-cluster", "clusters"),
+                         ("lr-annotate", "te_hits"), ("lr-call", "calls"),
+                         ("lr-genotype", "genotypes"),
+                         ("lr-absence", "ref_absence")):  # fmt: skip
+        assert names[label] == {f"longread/S.{table}.tsv.gz",
+                                f"longread/S.{table}.tsv.gz.partial"}, label  # fmt: skip
+    export = names["lr-export"]
+    assert "results/ALL.repeat.ref_absence.txt" in export
+    assert "results/.ALL.repeat.lr-export.partial" in export
+    assert "results/ALL.repeat.all_nonref_insert.characTErized.txt.partial" in export
+    assert stages["lr-export"].marker == (
+        res / "ALL.repeat.all_nonref_insert.characTErized.txt"
+    )
+    assert all(st.marker in st.outputs for st in stages.values())
+    assert stages["lr-place"].marker == lrdir / "S.sites.tsv.gz"
+
+
+# --- review fixes: rerun cascade (synthetic insert) ---------------------------
+
+
+def _first_run(lr_synthetic, tmp_path: Path, *extra: str) -> tuple[list[str], Path]:
+    fa, fq = lr_synthetic
+    lib = _lib(fq, tmp_path)
+    out = tmp_path / "out"
+    argv = ["run-all", "--read-type", "hifi", "-T", str(lib), "-g", str(fa), "-n",
+            "S", "-o", str(out), "--consensus-engine", "spoa", "--min-depth", "3",
+            *(extra or ("-1", str(fq)))]  # fmt: skip
+    assert main(argv) == 0
+    return argv, out
+
+
+def _stage_lines(caplog) -> dict[str, str]:
+    """``stage -> 'ran'|'skipped'`` from the run-all log records."""
+    seen = {}
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        for s in [*LR_STAGES, "lr-absence"]:
+            if msg == f"run-all: {s}":
+                seen[s] = "ran"
+            elif msg.startswith(f"run-all: {s} skipped"):
+                seen[s] = "skipped"
+    return seen
+
+
+@needs_tools
+def test_rerun_after_deleting_genotypes_redoes_genotype_and_export(
+    lr_synthetic: tuple[Path, Path], tmp_path: Path, caplog
+) -> None:
+    caplog.set_level("INFO")
+    argv, out = _first_run(lr_synthetic, tmp_path)
+    char = out / "results" / "ALL.repeat.all_nonref_insert.characTErized.txt"
+    old = char.stat().st_mtime_ns
+    (out / "longread" / "S.genotypes.tsv.gz").unlink()
+    caplog.clear()
+    assert main(argv) == 0
+    stages = _stage_lines(caplog)
+    assert stages["lr-place"] == "skipped"
+    assert stages["lr-genotype"] == "ran" and stages["lr-export"] == "ran"
+    assert char.stat().st_mtime_ns > old  # fresh, not the stale export
+    assert f"removing {char}" in caplog.text
+    assert len(_char_rows(out / "results")) == 1
+
+
+@needs_tools
+def test_rerun_after_deleting_sites_does_not_refuse(
+    lr_synthetic: tuple[Path, Path], tmp_path: Path, caplog
+) -> None:
+    caplog.set_level("INFO")
+    argv, out = _first_run(lr_synthetic, tmp_path)
+    lrdir = out / "longread"
+    (lrdir / "S.sites.tsv.gz").unlink()
+    leftover = lrdir / "S.sites.tsv.gz.partial"
+    leftover.write_text("crashed run\n")  # a killed lr-place leaves this
+    caplog.clear()
+    assert main(argv) == 0
+    assert "refusing to overwrite" not in caplog.text
+    assert f"removing {lrdir / 'S.te_insertions.fa'}" in caplog.text
+    assert f"removing {leftover}" in caplog.text and not leftover.exists()
+    stages = _stage_lines(caplog)
+    assert stages["lr-call"] == "skipped"
+    assert all(stages[s] == "ran" for s in ("lr-place", "lr-genotype", "lr-export"))
+    assert (lrdir / "S.sites.tsv.gz").is_file()
+
+
+@needs_tools
+def test_earlier_marker_newer_reruns_later_stages(
+    lr_synthetic: tuple[Path, Path], tmp_path: Path, caplog
+) -> None:
+    import os
+    import time
+
+    caplog.set_level("INFO")
+    argv, out = _first_run(lr_synthetic, tmp_path)
+    past = time.time() - 1000
+    for p in out.rglob("*"):
+        os.utime(p, (past, past), follow_symlinks=False)
+    calls = out / "longread" / "S.calls.tsv.gz"
+    calls.touch()  # newer than lr-place's sites.tsv.gz
+    caplog.clear()
+    assert main(argv) == 0
+    stages = _stage_lines(caplog)
+    assert stages["lr-call"] == "skipped"
+    assert all(stages[s] == "ran" for s in ("lr-place", "lr-genotype", "lr-export"))
+    assert "older than" in caplog.text
+    caplog.clear()
+    assert main(argv) == 0
+    assert set(_stage_lines(caplog).values()) == {"skipped"}
+
+
+@needs_tools
+def test_bam_without_sidecar_reruns_lr_align(
+    lr_synthetic: tuple[Path, Path], tmp_path: Path, caplog
+) -> None:
+    caplog.set_level("INFO")
+    argv, out = _first_run(lr_synthetic, tmp_path)
+    lrdir = out / "longread"
+    (lrdir / "S.lr.meta.tsv").unlink()  # an lr-align killed before the sidecar
+    caplog.clear()
+    assert main(argv) == 0
+    stages = _stage_lines(caplog)
+    assert all(v == "ran" for v in stages.values()) and len(stages) == len(LR_STAGES)
+    assert f"removing {lrdir / 'S.lr.bam'}" in caplog.text
+    assert (lrdir / "S.lr.meta.tsv").is_file()
+
+
+@needs_tools
+def test_run_all_bam_end_to_end(
+    lr_synthetic: tuple[Path, Path], tmp_path: Path, caplog
+) -> None:
+    from RelocaTE3.longread.align import align_reads
+
+    caplog.set_level("INFO")
+    fa, fq = lr_synthetic
+    user = tmp_path / "user"
+    user.mkdir()
+    bam = align_reads(fa, [fq], ReadType.HIFI, user / "reads.bam", 1)
+    argv, out = _first_run(lr_synthetic, tmp_path, "--bam", str(bam))
+    lrdir = out / "longread"
+    assert (lrdir / "S.lr.bam").is_symlink()
+    assert (lrdir / "S.lr.bam").resolve() == bam.resolve()
+    assert (lrdir / "S.lr.meta.tsv").is_file()
+    rows = _char_rows(out / "results")
+    assert len(rows) == 1 and rows[0][7] == "homozygous"
+    caplog.clear()
+    assert main(argv) == 0
+    assert set(_stage_lines(caplog).values()) == {"skipped"}
+    # link without its sidecar: relinked, the user's BAM untouched
+    (lrdir / "S.lr.meta.tsv").unlink()
+    caplog.clear()
+    assert main(argv) == 0
+    assert _stage_lines(caplog)["lr-align"] == "ran"
+    assert bam.is_file() and (lrdir / "S.lr.bam").resolve() == bam.resolve()
+
+
+# --- review fixes: run-batch --------------------------------------------------
+
+
+def test_run_batch_fq_dir_refused_with_long_read_type(tmp_path: Path, caplog,
+                                                      monkeypatch) -> None:  # fmt: skip
+    monkeypatch.setattr(cli, "cmd_run_all", lambda a: pytest.fail("ran"))
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir()
+    (fq_dir / "A_R1.fq").write_text("@r\nA\n+\nI\n")
+    (fq_dir / "A_R2.fq").write_text("@r\nA\n+\nI\n")
+    assert main(["run-batch", "--fq-dir", str(fq_dir), "--read-type", "ont", "-T",
+                 "te.fa", "-g", "g.fa", "-o", str(tmp_path / "out")]) == 1  # fmt: skip
+    assert "--fq-dir finds paired short reads; use --samples" in caplog.text
+    assert not (tmp_path / "out").exists()
+
+
+def test_sheet_long_read_row_with_r2_rejected(tmp_path: Path) -> None:
+    fq = tmp_path / "a.fq"
+    fq.write_text("@r\nA\n+\nI\n")
+    sheet = tmp_path / "s.csv"
+    sheet.write_text(f"sample_id,r1_fq,r2_fq,read_type\nA,{fq},,ont\n"
+                     f"B,{fq},{fq},hifi\n")  # fmt: skip
+    with pytest.raises(ValueError, match=r"sample 'B'.*r2_fq.*hifi"):
+        read_sample_sheet(sheet)
+
+
+def test_run_batch_default_long_read_row_with_r2_rejected(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
+    monkeypatch.setattr(cli, "cmd_run_all", lambda a: pytest.fail("ran"))
+    fq = tmp_path / "a.fq"
+    fq.write_text("@r\nA\n+\nI\n")
+    sheet = tmp_path / "s.csv"
+    sheet.write_text(f"sample_id,r1_fq,r2_fq,read_type\nA,{fq},{fq},\n")
+    assert main(["run-batch", "--samples", str(sheet), "--read-type", "clr", "-T",
+                 "te.fa", "-g", "g.fa", "-o", str(tmp_path / "out")]) == 1  # fmt: skip
+    assert "sample 'A'" in caplog.text and "r2_fq" in caplog.text
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_batch_error_names_the_rows_read_types(tmp_path: Path, caplog,
+                                                   monkeypatch) -> None:  # fmt: skip
+    monkeypatch.setattr(cli, "cmd_run_all", lambda a: pytest.fail("ran"))
+    assert _batch(tmp_path, [("L", "hifi"), ("M", "ont")], "--genotype") == 1
+    assert "short-read options are not used with read types hifi, ont" in caplog.text
+    assert "long-read" not in caplog.text
+
+
+def test_run_batch_long_min_depth_checked_before_any_sample(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
+    monkeypatch.setattr(cli, "cmd_run_all", lambda a: pytest.fail("ran"))
+    assert _batch(tmp_path, [("S", ""), ("L", "hifi")], "--min-depth", "0") == 1
+    assert "--min-depth must be at least 1" in caplog.text
+
+
+def _fake_run_all(seen: list):
+    def run(a):
+        seen.append((a.name, a.read_type, a.genotype))
+        results = Path(a.outdir) / "results"
+        results.mkdir(parents=True, exist_ok=True)
+        (results / "ALL.repeat.all_nonref_insert.txt").write_text("x\n")
+        (results / "ALL.repeat.all_nonref_insert.characTErized.txt").write_text(
+            CHARACTERIZED_HEADER + "\n"
+        )
+        return 0
+
+    return run
+
+
+def test_mixed_batch_with_genotype_cohort_has_every_sample(
+    tmp_path: Path, monkeypatch
+) -> None:
+    seen, cohort = [], []
+    monkeypatch.setattr(cli, "cmd_run_all", _fake_run_all(seen))
+    monkeypatch.setattr(cli, "_batch_cohort",
+                        lambda a, r, names, g: cohort.append((names, g)))  # fmt: skip
+    assert _batch(tmp_path, [("L", "hifi"), ("S", "")], "--genotype") == 0
+    assert sorted(seen) == [("L", "hifi", False), ("S", "short", True)]
+    assert cohort == [(["L", "S"], True)]
+
+
+def test_mixed_batch_without_genotype_logs_short_rows_left_out(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
+    caplog.set_level("INFO")
+    seen, cohort = [], []
+    monkeypatch.setattr(cli, "cmd_run_all", _fake_run_all(seen))
+    monkeypatch.setattr(cli, "_batch_cohort",
+                        lambda a, r, names, g: cohort.append((names, g)))  # fmt: skip
+    assert _batch(tmp_path, [("L", "hifi"), ("S", ""), ("T", "")]) == 0
+    assert cohort == [(["L"], True)]
+    assert "cohort: 2 short-read samples not genotyped, left out" in caplog.text
+
+
+def test_run_batch_jobs_2_with_long_rows(tmp_path: Path, monkeypatch) -> None:
+    seen = []
+    monkeypatch.setattr(cli, "cmd_run_all", _fake_run_all(seen))
+    monkeypatch.setattr(cli, "_batch_cohort", lambda *a: None)
+    assert _batch(tmp_path, [("A", "hifi"), ("B", "ont"), ("C", "")],
+                  "--jobs", "2") == 0  # fmt: skip
+    assert sorted(seen) == [("A", "hifi", False), ("B", "ont", False),
+                            ("C", "short", False)]  # fmt: skip
