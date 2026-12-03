@@ -68,12 +68,18 @@ workflow {
     // because nf-schema 3.0.0 applies validation.allowParamsSubstitution
     // (on in the test profile: ${params.test_data}) only in samplesheetToList.
     // Still before any task runs.
-    // Sheet rows [ meta (id), fastq_1, fastq_2, genotype_bam ] grouped into
-    // one item per sample, in sheet order:
-    // [ meta, [ R1 lanes ], [ R2 lanes ], genotype_bam or [] ].
-    ch_samples = channel.fromList(
-        groupLanes(samplesheetToList(params.input, "${projectDir}/assets/schema_input.json"))
-    )
+    // Sheet rows [ meta (id, read_type), fastq_1, fastq_2, genotype_bam, bam ]
+    // grouped into one item per sample, in sheet order (groupLanes):
+    //   short: [ meta, [ R1 lanes ], [ R2 lanes ], genotype_bam or [] ]
+    //   long:  [ meta, [ FASTQs ], [], bam or [] ]
+    def samples = groupLanes(samplesheetToList(params.input, "${projectDir}/assets/schema_input.json"))
 
-    RELOCATE3(ch_samples)
+    // The long-read stages are not wired into the workflow yet (L6 Task 4
+    // branches on meta.read_type); stop rather than run long reads as short.
+    def longRead = samples.findAll { s -> s[0].read_type != 'short' }
+    if (longRead) {
+        error("Long-read samples are not run by the pipeline yet: ${longRead.collect { s -> "${s[0].id} (${s[0].read_type})" }.join(', ')}. Run them with `relocaTE3 run-all --read-type`.")
+    }
+
+    RELOCATE3(channel.fromList(samples))
 }

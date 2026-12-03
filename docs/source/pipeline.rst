@@ -186,7 +186,7 @@ The sample sheet lists one row per sample (or per lane: rows sharing a sample na
    * - ``--input``
      - string
      - (none)
-     - Sample sheet (CSV): sample,fastq_1,fastq_2[,genotype_bam]. (required)
+     - Sample sheet (CSV): sample,fastq_1,fastq_2[,genotype_bam][,read_type,bam]. (required)
    * - ``--genome``
      - string
      - (none)
@@ -331,6 +331,34 @@ On by default in the pipeline (opt-in with --genotype for run-all), so the cohor
      - string
      - ``bcftools``
      - bcftools executable, used only with --excision (run-all --bcftools).
+
+Long-read options
+~~~~~~~~~~~~~~~~~
+
+Used only for long-read samples (sample sheet read_type ont, ont-hq, hifi or clr). Same names and defaults as relocaTE3 run-all --read-type.
+
+Long-read samples use the shared genome, te_library and repeatmasker (the reference TE annotation: it enables lr-absence and the reference-TE boundary flag, and is passed to lr-export).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 10 16 52
+
+   * - Parameter
+     - Type
+     - Default
+     - Description
+   * - ``--ref_te_family_map``
+     - string
+     - (none)
+     - Annotation-name -> TE-library-family map (TSV) for the --repeatmasker annotation (run-all --family-map). Optional.
+   * - ``--consensus_engine``
+     - string
+     - ``auto``
+     - Consensus engine of lr-place (run-all --consensus-engine). One of: ``auto``, ``abpoa``, ``spoa``.
+   * - ``--long_read_min_depth``
+     - integer
+     - (none)
+     - Minimum reads at a site to genotype it, in lr-genotype and lr-absence (run-all --min-depth). Default: the stages' own (5).
 
 Report options
 ~~~~~~~~~~~~~~

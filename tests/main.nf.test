@@ -488,6 +488,131 @@ nextflow_pipeline {
         }
     }
 
+    // Sample sheet read_type and bam columns (assets/schema_input.json rules,
+    // groupLanes rules). Every sheet has the six columns
+    // sample,fastq_1,fastq_2,genotype_bam,read_type,bam; R1/R2 are the Chr3
+    // short reads (only the file names matter: no task runs), BAM/BAM2 empty
+    // files with an index beside them, NOIDX one without.
+    [
+        'a long-read row with fastq_2': [
+            "h,R1,R2,,hifi,\n", ['fastq_2']],
+        'a long-read row with genotype_bam': [
+            "h,R1,,BAM,ont,\n", ['genotype_bam']],
+        'a long-read row with both fastq_1 and bam': [
+            "h,R1,,,ont-hq,BAM\n", ['exactly one of fastq_1 and bam']],
+        'a long-read row with neither fastq_1 nor bam': [
+            "h,,,,clr,\n", ['exactly one of fastq_1 and bam']],
+        'bam on a short-read row (empty read_type)': [
+            "s,R1,R2,,,BAM\n", ['bam is for long-read rows']],
+        'bam on a short-read row (read_type short)': [
+            "s,R1,R2,,short,BAM\n", ['bam is for long-read rows']],
+        'a short-read row without fastq_1': [
+            "s,,,,short,\n", ['fastq_1']],
+        'an unknown read_type': [
+            "s,R1,,,pacbio,\n", ['read_type', 'hifi']],
+        'two long read types in one sample': [
+            "m,R1,,,hifi,\nm,R1,,,ont,\n", ["Sample 'm'", 'read_type', 'hifi', 'ont']],
+        'short and long rows in one sample': [
+            "m,R1,R2,,,\nm,R1,,,hifi,\n", ["Sample 'm'", 'read_type', 'short', 'hifi']],
+        'a long-read sample mixing FASTQ and bam rows': [
+            "m,R1,,,hifi,\nm,,,,hifi,BAM\n", ["Sample 'm'", 'bam']],
+        'a long-read sample with two bam rows': [
+            "m,,,,hifi,BAM\nm,,,,hifi,BAM2\n", ["Sample 'm'", 'bam']],
+        'a long-read bam without its index': [
+            "m,,,,hifi,NOIDX\n", ["Sample 'm'", 'noindex.bam.bai']],
+    ].each { label, spec ->
+        test("sample sheet: rejects ${label} before any task runs") {
+            tag "validation"
+            tag "read_type"
+            options "-stub"
+
+            when {
+                def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+                def dir = new File("${outputDir}/inputs"); dir.mkdirs()
+                ['given.bam', 'given.bam.bai', 'other.bam', 'other.bam.bai', 'noindex.bam'].each { n -> new File(dir, n).text = '' }
+                def body = spec[0]
+                    .replace('NOIDX', "${dir}/noindex.bam")
+                    .replace('BAM2', "${dir}/other.bam")
+                    .replace('BAM', "${dir}/given.bam")
+                    .replace('R1', "${reads}_1.fq.gz")
+                    .replace('R2', "${reads}_2.fq.gz")
+                def sheet = new File(dir, 'samplesheet.csv')
+                sheet.text = "sample,fastq_1,fastq_2,genotype_bam,read_type,bam\n" + body
+                params {
+                    input  = sheet.absolutePath
+                    outdir = "${outputDir}/results"
+                }
+            }
+
+            then {
+                def log = (workflow.stdout + workflow.stderr).join("\n")
+                assert workflow.failed
+                spec[1].each { s -> assert log.contains(s) : s }
+                assert workflow.trace.tasks().size() == 0
+            }
+        }
+    }
+
+    test("sample sheet: read_type and bam columns with short-read rows run as before") {
+        tag "validation"
+        tag "read_type"
+        options "-stub"
+
+        when {
+            def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+            def sheet = new File("${outputDir}/samplesheet_short.csv")
+            sheet.parentFile.mkdirs()
+            sheet.text = "sample,fastq_1,fastq_2,genotype_bam,read_type,bam\n" +
+                "a,${reads}_1.fq.gz,${reads}_2.fq.gz,,,\n" +
+                "b,${reads}_1.fq.gz,${reads}_2.fq.gz,,short,\n"
+            params {
+                input  = sheet.absolutePath
+                outdir = "${outputDir}/results"
+            }
+        }
+
+        then {
+            def n = { String p -> workflow.trace.tasks().count { t -> t.name.tokenize(' ')[0].tokenize(':')[-1] == p } }
+            assert workflow.success
+            assert n('CAT_FASTQ') == 0
+            ['RELOCATE3_TE_SPLIT', 'RELOCATE3_ALIGN_GENOME', 'RELOCATE3_FIND_INSERTIONS',
+             'RELOCATE3_CHARACTERIZE', 'RELOCATE3_SAMPLE_STATS'].each { p -> assert n(p) == 2 : p }
+            assert new File("${outputDir}/results").list().toList().sort() == ['a', 'b', 'cohort', 'multiqc', 'pipeline_info']
+        }
+    }
+
+    // Until the long-read subworkflow exists (L6 Task 4), main.nf stops on
+    // long-read samples, naming each with its meta.read_type: this checks
+    // that read_type travels from the sheet through groupLanes into meta.
+    test("sample sheet: long-read samples reach meta.read_type") {
+        tag "validation"
+        tag "read_type"
+        options "-stub"
+
+        when {
+            def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+            def dir = new File("${outputDir}/inputs"); dir.mkdirs()
+            ['given.bam', 'given.bam.bai'].each { n -> new File(dir, n).text = '' }
+            def sheet = new File(dir, 'samplesheet_longread.csv')
+            sheet.text = "sample,fastq_1,fastq_2,genotype_bam,read_type,bam\n" +
+                "h,${reads}_1.fq.gz,,,hifi,\n" +
+                "h,${reads}_2.fq.gz,,,hifi,\n" +
+                "o,,,,ont-hq,${dir}/given.bam\n"
+            params {
+                input  = sheet.absolutePath
+                outdir = "${outputDir}/results"
+            }
+        }
+
+        then {
+            def log = (workflow.stdout + workflow.stderr).join("\n")
+            assert workflow.failed
+            assert log.contains('h (hifi)')
+            assert log.contains('o (ont-hq)')
+            assert workflow.trace.tasks().size() == 0
+        }
+    }
+
     // A real run (stub mode would put the stub: block in .command.sh) with a
     // distinct, non-default value for every calling setting; each value must
     // follow its own flag in the right task's .command.sh. Option strings with

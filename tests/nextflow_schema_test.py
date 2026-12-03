@@ -22,6 +22,7 @@ from RelocaTE3.insertions import require_unknown_tsd
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "nextflow_schema.json"
+SHEET_SCHEMA = ROOT / "assets" / "schema_input.json"
 CONFIG = ROOT / "nextflow.config"
 
 # Pipeline param -> run-all argparse dest. Same meaning, same default.
@@ -43,6 +44,9 @@ RUN_ALL_DEST = {
     "distance": "distance",
     "excision": "excision",
     "bcftools": "bcftools",
+    "ref_te_family_map": "family_map",
+    "consensus_engine": "consensus_engine",
+    "long_read_min_depth": "min_depth",
 }
 
 
@@ -196,7 +200,6 @@ def test_container_tag_default_names_a_published_image():
         assert tag == str(version)
 
 
-
 def test_slurm_partition_param():
     props = _schema_properties()
     assert _config_params()["slurm_partition"] == "intel"
@@ -259,7 +262,11 @@ def test_blat_chunk_reads_default_is_the_unsplit_chunk_size():
 def test_blat_scatter_params_have_their_own_schema_group():
     schema = json.loads(SCHEMA.read_text())
     group = schema["$defs"]["scatter_options"]
-    assert set(group["properties"]) == {"blat_scatter", "blat_chunks_per_task", "blat_chunk_reads"}
+    assert set(group["properties"]) == {
+        "blat_scatter",
+        "blat_chunks_per_task",
+        "blat_chunk_reads",
+    }
     assert {"$ref": "#/$defs/scatter_options"} in schema["allOf"]
 
 
@@ -282,10 +289,79 @@ def test_every_boolean_param_is_typed_in_main_nf():
     as the String "false", which is true in Groovy. Only a param typed Boolean
     in main.nf's params block arrives as a Boolean. `help` is boolean or a
     parameter name, so it stays untyped (main.nf handles both)."""
-    booleans = {name for name, prop in _schema_properties().items()
-                if prop.get("type") == "boolean"}
+    booleans = {
+        name
+        for name, prop in _schema_properties().items()
+        if prop.get("type") == "boolean"
+    }
     typed = _main_nf_typed_params()
     config = _config_params()
     assert booleans == {name for name, (kind, _) in typed.items() if kind == "Boolean"}
     for name in booleans:
         assert typed[name][1] == config[name], name
+
+
+# ------------------------------------------------------- long-read params
+
+
+def test_long_read_params_have_their_own_schema_group():
+    schema = json.loads(SCHEMA.read_text())
+    group = schema["$defs"]["long_read_options"]
+    assert set(group["properties"]) == {
+        "ref_te_family_map",
+        "consensus_engine",
+        "long_read_min_depth",
+    }
+    assert {"$ref": "#/$defs/long_read_options"} in schema["allOf"]
+
+
+def test_long_read_param_types():
+    from RelocaTE3.longread.consensus import ENGINES
+
+    props = _schema_properties()
+    assert props["consensus_engine"]["enum"] == list(ENGINES)
+    assert props["consensus_engine"]["default"] == "auto"
+    assert props["ref_te_family_map"]["format"] == "file-path"
+    assert props["ref_te_family_map"]["exists"] is True
+    assert props["long_read_min_depth"]["type"] == "integer"
+    assert props["long_read_min_depth"]["minimum"] == 1
+
+
+# ------------------------------------------------------- sample sheet schema
+
+
+def _sheet_item() -> dict:
+    return json.loads(SHEET_SCHEMA.read_text())["items"]
+
+
+def test_sheet_read_type_enum_matches_the_python_tuple():
+    from RelocaTE3.samples import READ_TYPES
+
+    read_type = _sheet_item()["properties"]["read_type"]
+    assert read_type["enum"] == list(READ_TYPES)
+    assert read_type["default"] == "short"
+    assert read_type["meta"] == ["read_type"]
+
+
+def test_sheet_columns_in_tuple_order():
+    """samplesheetToList emits non-meta columns in this order (groupLanes)."""
+    assert list(_sheet_item()["properties"]) == [
+        "sample",
+        "fastq_1",
+        "fastq_2",
+        "genotype_bam",
+        "read_type",
+        "bam",
+    ]
+
+
+def test_sheet_bam_is_a_bam_or_cram_path():
+    bam = _sheet_item()["properties"]["bam"]
+    assert bam["format"] == "file-path"
+    assert bam["exists"] is True
+    assert bam["pattern"] == "^\\S+\\.(bam|cram)$"
+
+
+def test_sheet_requires_only_sample_unconditionally():
+    """fastq_1 is required by the short-read rule (allOf), not for every row."""
+    assert _sheet_item()["required"] == ["sample"]

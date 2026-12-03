@@ -18,7 +18,7 @@
                     "exists": true,
                     "mimetype": "text/csv",
                     "pattern": "^\\S+\\.csv$",
-                    "description": "Sample sheet (CSV): sample,fastq_1,fastq_2[,genotype_bam].",
+                    "description": "Sample sheet (CSV): sample,fastq_1,fastq_2[,genotype_bam][,read_type,bam].",
                     "help_text": "Relative read paths in the sheet are resolved against the directory Nextflow is launched from, not the sheet's own directory.",
                     "fa_icon": "fas fa-file-csv"
                 },
@@ -197,6 +197,32 @@
                 }
             }
         },
+        "long_read_options": {
+            "title": "Long-read options",
+            "type": "object",
+            "description": "Used only for long-read samples (sample sheet read_type ont, ont-hq, hifi or clr). Same names and defaults as relocaTE3 run-all --read-type.",
+            "help_text": "Long-read samples use the shared genome, te_library and repeatmasker (the reference TE annotation: it enables lr-absence and the reference-TE boundary flag, and is passed to lr-export).",
+            "properties": {
+                "ref_te_family_map": {
+                    "type": "string",
+                    "format": "file-path",
+                    "exists": true,
+                    "description": "Annotation-name -> TE-library-family map (TSV) for the --repeatmasker annotation (run-all --family-map). Optional.",
+                    "fa_icon": "fas fa-file"
+                },
+                "consensus_engine": {
+                    "type": "string",
+                    "enum": ["auto", "abpoa", "spoa"],
+                    "default": "auto",
+                    "description": "Consensus engine of lr-place (run-all --consensus-engine)."
+                },
+                "long_read_min_depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Minimum reads at a site to genotype it, in lr-genotype and lr-absence (run-all --min-depth). Default: the stages' own (5)."
+                }
+            }
+        },
         "report_options": {
             "title": "Report options",
             "type": "object",
@@ -282,6 +308,7 @@
         { "$ref": "#/$defs/calling_options" },
         { "$ref": "#/$defs/scatter_options" },
         { "$ref": "#/$defs/genotyping_options" },
+        { "$ref": "#/$defs/long_read_options" },
         { "$ref": "#/$defs/report_options" },
         { "$ref": "#/$defs/container_options" },
         { "$ref": "#/$defs/profile_options" },
