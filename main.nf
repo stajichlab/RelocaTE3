@@ -72,14 +72,8 @@ workflow {
     // grouped into one item per sample, in sheet order (groupLanes):
     //   short: [ meta, [ R1 lanes ], [ R2 lanes ], genotype_bam or [] ]
     //   long:  [ meta, [ FASTQs ], [], bam or [] ]
+    // RELOCATE3 branches them on meta.read_type.
     def samples = groupLanes(samplesheetToList(params.input, "${projectDir}/assets/schema_input.json"))
-
-    // The long-read stages are not wired into the workflow yet (L6 Task 4
-    // branches on meta.read_type); stop rather than run long reads as short.
-    def longRead = samples.findAll { s -> s[0].read_type != 'short' }
-    if (longRead) {
-        error("Long-read samples are not run by the pipeline yet: ${longRead.collect { s -> "${s[0].id} (${s[0].read_type})" }.join(', ')}. Run them with `relocaTE3 run-all --read-type`.")
-    }
 
     RELOCATE3(channel.fromList(samples))
 }

@@ -1,41 +1,55 @@
 /*
  * RELOCATE3: per-sample TE insertion calling, as `relocaTE3 run-all` per sample.
  *
- *   samples (grouped by groupLanes in main.nf, before any task)
- *                     -> CAT_FASTQ (only for a sample with several lanes)
- *   genome            -> PREPARE_GENOME (once)
- *   per sample        -> ONE_SAMPLE
- *   all characterized -> RELOCATE3_COHORT (once; only if any sample was characterized)
+ *   samples (grouped by groupLanes in main.nf, before any task), by meta.read_type:
+ *     short           -> CAT_FASTQ (only for a sample with several lanes)
+ *                     -> ONE_SAMPLE
+ *     ont, ont-hq, hifi, clr
+ *                     -> LONG_READ_SAMPLE (run-all --read-type; several FASTQs
+ *                        go to lr-align together, never through CAT_FASTQ)
+ *   genome            -> PREPARE_GENOME (once, for both)
+ *   all characterized -> RELOCATE3_COHORT (once; short- and long-read tables
+ *                        alike; only if any sample was characterized)
  *   summaries         -> MULTIQC (once, at the end; unless skip_multiqc)
  *   versions.yml      -> ${params.outdir}/pipeline_info/software_versions.yml
  *
  * Published files (conf/modules.config): each sample's are run-all's, under
- * ${params.outdir}/<sample>/; the cohort's under ${params.outdir}/cohort/;
+ * ${params.outdir}/<sample>/ (long reads: longread/ and results/); the cohort's under ${params.outdir}/cohort/;
  * the report under ${params.outdir}/multiqc/.
  */
 
 include { CAT_FASTQ      } from '../modules/local/cat_fastq/main'
 include { PREPARE_GENOME } from '../subworkflows/local/prepare_genome'
 include { ONE_SAMPLE     } from '../subworkflows/local/one_sample'
+include { LONG_READ_SAMPLE } from '../subworkflows/local/long_read_sample'
 include { RELOCATE3_COHORT } from '../modules/local/relocate3_cohort/main'
 include { MULTIQC        } from '../modules/local/multiqc/main'
 
 workflow RELOCATE3 {
     take:
-    ch_samples // channel: [ meta (id, read_type), [ R1 lanes ], [ R2 lanes ], genotype_bam or [] ], one per short-read sample (groupLanes)
+    ch_samples // channel: one per sample (groupLanes): short [ meta (id, read_type), [ R1 lanes ], [ R2 lanes ], genotype_bam or [] ]; long [ meta, [ FASTQs ], [], bam or [] ]
 
     main:
     ch_versions = channel.empty()
+
+    // Short-read samples take the path below, unchanged; long-read samples
+    // (meta.read_type ont, ont-hq, hifi, clr) go to LONG_READ_SAMPLE.
+    ch_by_type = ch_samples
+        .branch { meta, _reads_1, _reads_2, _bam ->
+            short_read: meta.read_type == 'short'
+            long_read: true
+        }
+    ch_short = ch_by_type.short_read
 
     // The genotype BAM travels apart from meta and the reads: only
     // CHARACTERIZE reads it, so adding, moving or touching it must not change
     // the inputs (and -resume hashes) of the sample's other tasks.
     // [ meta, BAM/CRAM, index ] for samples that bring their own alignment
-    ch_genotype_bams = ch_samples
+    ch_genotype_bams = ch_short
         .filter { _meta, _reads_1, _reads_2, bam -> bam }
         .map { meta, _reads_1, _reads_2, bam -> [ meta, bam, genotypeBamIndex(meta.id, bam) ] }
 
-    ch_lanes = ch_samples
+    ch_lanes = ch_short
         .map { meta, reads_1, reads_2, _bam -> [ meta, reads_1, reads_2 ] }
         .branch { _meta, reads_1, _reads_2 ->
             merge: reads_1.size() > 1
@@ -53,21 +67,44 @@ workflow RELOCATE3 {
     PREPARE_GENOME(file(params.genome, checkIfExists: true))
     ch_versions = ch_versions.mix(PREPARE_GENOME.out.versions)
 
+    def te_library = file(params.te_library, checkIfExists: true)
+    def repeatmasker = params.repeatmasker ? file(params.repeatmasker, checkIfExists: true) : []
+
     ONE_SAMPLE(
         ch_reads,
         PREPARE_GENOME.out.genome_with_index,
-        file(params.te_library, checkIfExists: true),
-        params.repeatmasker ? file(params.repeatmasker, checkIfExists: true) : [],
+        te_library,
+        repeatmasker,
         ch_genotype_bams
     )
     ch_versions = ch_versions.mix(ONE_SAMPLE.out.versions)
 
+    // Long reads: [ meta, [ FASTQs ] or [], BAM/CRAM or [], its index or [] ].
+    // The reference TE annotation is params.repeatmasker (the long-read code
+    // also reads GFF3/BED, by extension); the family map is used only with it.
+    if (params.ref_te_family_map && !params.repeatmasker) {
+        log.warn("--ref_te_family_map is used only with --repeatmasker (the reference TE annotation); ignored")
+    }
+    LONG_READ_SAMPLE(
+        ch_by_type.long_read
+            .map { meta, fastqs, _unused, bam ->
+                [ meta, fastqs, bam ? [ bam ] : [], bam ? [ genotypeBamIndex(meta.id, bam, 'bam') ] : [] ]
+            },
+        PREPARE_GENOME.out.genome_with_index,
+        te_library,
+        repeatmasker,
+        params.repeatmasker && params.ref_te_family_map ? file(params.ref_te_family_map, checkIfExists: true) : []
+    )
+    ch_versions = ch_versions.mix(LONG_READ_SAMPLE.out.versions)
+
     // Cohort tables, once. toSortedList waits for every sample and orders the
     // tables by sample id, so the task's inputs (-resume) do not depend on
     // the order samples finish. It emits [] when no sample was characterized
-    // (--genotype false, no genotype_bam): then no COHORT.
+    // (--genotype false, no genotype_bam, no long-read sample): then no
+    // COHORT. Long-read samples are always characterized (lr-export).
     RELOCATE3_COHORT(
         ONE_SAMPLE.out.characterized
+            .mix(LONG_READ_SAMPLE.out.characterized)
             .map { meta, table -> [ meta.id, table ] }
             .toSortedList { a, b -> a[0] <=> b[0] }
             .filter { pairs -> pairs.size() > 0 }

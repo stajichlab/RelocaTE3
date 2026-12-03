@@ -581,10 +581,12 @@ nextflow_pipeline {
         }
     }
 
-    // Until the long-read subworkflow exists (L6 Task 4), main.nf stops on
-    // long-read samples, naming each with its meta.read_type: this checks
-    // that read_type travels from the sheet through groupLanes into meta.
-    test("sample sheet: long-read samples reach meta.read_type") {
+    // Long-read samples (meta.read_type from the sheet through groupLanes)
+    // run LONG_READ_SAMPLE, one task per stage per sample, next to a
+    // short-read sample on the unchanged short-read path; all three join the
+    // cohort. Several FASTQs of one long-read sample go to one LR_ALIGN task
+    // (no CAT_FASTQ); a given bam is staged with its index.
+    test("sample sheet: long-read samples run the long-read stages and join the cohort") {
         tag "validation"
         tag "read_type"
         options "-stub"
@@ -597,7 +599,8 @@ nextflow_pipeline {
             sheet.text = "sample,fastq_1,fastq_2,genotype_bam,read_type,bam\n" +
                 "h,${reads}_1.fq.gz,,,hifi,\n" +
                 "h,${reads}_2.fq.gz,,,hifi,\n" +
-                "o,,,,ont-hq,${dir}/given.bam\n"
+                "o,,,,ont-hq,${dir}/given.bam\n" +
+                "s,${reads}_1.fq.gz,${reads}_2.fq.gz,,short,\n"
             params {
                 input  = sheet.absolutePath
                 outdir = "${outputDir}/results"
@@ -605,11 +608,93 @@ nextflow_pipeline {
         }
 
         then {
-            def log = (workflow.stdout + workflow.stderr).join("\n")
-            assert workflow.failed
-            assert log.contains('h (hifi)')
-            assert log.contains('o (ont-hq)')
-            assert workflow.trace.tasks().size() == 0
+            def n = { String p -> workflow.trace.tasks().count { t -> t.name.tokenize(' ')[0].tokenize(':')[-1] == p } }
+            assert workflow.success
+            assert n('CAT_FASTQ') == 0
+            assert n('RELOCATE3_INDEX_GENOME') == 1
+            ['RELOCATE3_LR_ALIGN', 'RELOCATE3_LR_SIGNATURES', 'RELOCATE3_LR_CLUSTER', 'RELOCATE3_LR_ANNOTATE',
+             'RELOCATE3_LR_CALL', 'RELOCATE3_LR_PLACE', 'RELOCATE3_LR_GENOTYPE', 'RELOCATE3_LR_ABSENCE',
+             'RELOCATE3_LR_EXPORT'].each { p -> assert n(p) == 2 : p }
+            ['RELOCATE3_TE_SPLIT', 'RELOCATE3_ALIGN_GENOME', 'RELOCATE3_FIND_INSERTIONS',
+             'RELOCATE3_CHARACTERIZE', 'RELOCATE3_SAMPLE_STATS'].each { p -> assert n(p) == 1 : p }
+            assert n('RELOCATE3_COHORT') == 1
+            assert new File("${outputDir}/results").list().toList().sort() == ['cohort', 'h', 'multiqc', 'o', 'pipeline_info', 's']
+
+            // simple process name + tag -> .command.sh text (stub mode: the
+            // stubs name their inputs in a comment)
+            def scripts = [:]
+            new File("${launchDir}/meta/trace.csv").readLines().drop(1).each { line ->
+                def f = line.split('\t')
+                def (dir, prefix) = f[1].tokenize('/')
+                def work = new File("${launchDir}/work/${dir}").listFiles().find { d -> d.name.startsWith(prefix) }
+                scripts[f[3].tokenize(':')[-1]] = new File(work, '.command.sh').text
+            }
+            def h_align = scripts['RELOCATE3_LR_ALIGN (h)']
+            assert h_align.contains('--read-type hifi --reads reads/1/MSU7.Chr3_2M.ALL_reads_6X_100_500_1.fq.gz reads/2/MSU7.Chr3_2M.ALL_reads_6X_100_500_2.fq.gz')
+            assert scripts['RELOCATE3_LR_ALIGN (o)'].contains('--read-type ont-hq --bam given/given.bam')
+            ['h', 'o'].each { id ->
+                assert scripts["RELOCATE3_LR_PLACE (${id})".toString()].contains('--ref-te-annotation MSU7.Chr3_2M.fa.RepeatMasker.out')
+                assert scripts["RELOCATE3_LR_EXPORT (${id})".toString()].contains("--ref-absence ${id}.ref_absence.tsv.gz")
+            }
+            def cohort = scripts['RELOCATE3_COHORT']
+            assert cohort.contains('h=tables/1/ALL.repeat.all_nonref_insert.characTErized.txt')
+            assert cohort.contains('o=tables/2/ALL.repeat.all_nonref_insert.characTErized.txt')
+            assert cohort.contains('s=tables/3/ALL.repeat.all_nonref_insert.characTErized.txt')
+
+            // run-all's long-read layout: stage tables in longread/, the
+            // short-read-format files in results/
+            ['h', 'o'].each { id ->
+                def root = "${outputDir}/results/${id}"
+                ["longread/${id}.lr.bam", "longread/${id}.lr.bam.bai", "longread/${id}.lr.meta.tsv",
+                 "longread/${id}.signatures.tsv.gz", "longread/${id}.clusters.tsv.gz",
+                 "longread/${id}.te_hits.tsv.gz", "longread/${id}.calls.tsv.gz",
+                 "longread/${id}.sites.tsv.gz", "longread/${id}.te_insertions.fa",
+                 "longread/${id}.genotypes.tsv.gz", "longread/${id}.ref_absence.tsv.gz",
+                 'results/ALL.repeat.all_nonref_insert.characTErized.txt',
+                 'results/ALL.repeat.all_nonref_insert.high_conf.gff',
+                 'results/ALL.repeat.ref_absence.txt'].each { f -> assert new File("${root}/${f}").exists() : "${id}: ${f}" }
+            }
+        }
+    }
+
+    test("long-read samples without --repeatmasker: no LR_ABSENCE, no annotation options") {
+        tag "read_type"
+        options "-stub"
+
+        when {
+            def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+            def sheet = new File("${outputDir}/samplesheet_longread.csv")
+            sheet.parentFile.mkdirs()
+            sheet.text = "sample,fastq_1,read_type\nh,${reads}_1.fq.gz,hifi\n"
+            params {
+                input             = sheet.absolutePath
+                outdir            = "${outputDir}/results"
+                repeatmasker      = null
+                ref_te_family_map = "${baseDir}/tests/data/longread_tiny/README.md"
+            }
+        }
+
+        then {
+            def n = { String p -> workflow.trace.tasks().count { t -> t.name.tokenize(' ')[0].tokenize(':')[-1] == p } }
+            assert workflow.success
+            assert n('RELOCATE3_LR_ABSENCE') == 0
+            assert n('RELOCATE3_LR_EXPORT') == 1
+            assert n('RELOCATE3_ALIGN_GENOME') == 0
+            assert n('RELOCATE3_COHORT') == 1
+            // log.warn reaches the run log, not the captured console output
+            assert new File("${launchDir}/meta/nextflow.log").text.contains('--ref_te_family_map is used only with --repeatmasker')
+            def results = new File("${outputDir}/results/h/results")
+            assert new File(results, 'ALL.repeat.all_nonref_insert.characTErized.txt').exists()
+            assert !new File(results, 'ALL.repeat.ref_absence.txt').exists()
+            new File("${launchDir}/meta/trace.csv").readLines().drop(1).each { line ->
+                def f = line.split('\t')
+                if (f[3].contains('RELOCATE3_LR_')) {
+                    def (dir, prefix) = f[1].tokenize('/')
+                    def work = new File("${launchDir}/work/${dir}").listFiles().find { d -> d.name.startsWith(prefix) }
+                    def cmd = new File(work, '.command.sh').text
+                    assert !cmd.contains('--ref-te-annotation') && !cmd.contains('--family-map') && !cmd.contains('--ref-absence') : f[3]
+                }
+            }
         }
     }
 
