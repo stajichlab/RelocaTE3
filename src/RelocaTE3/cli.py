@@ -258,14 +258,20 @@ def _menu_run(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 # Read-file options of the scatter subcommands: run-all's -1/-2 and run's -l/-r.
 def _add_scatter_reads(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "-1", "-l", "--left", "--r1",
+        "-1",
+        "-l",
+        "--left",
+        "--r1",
         required=True,
         dest="left",
         metavar="R1",
         help="Left/R1 read file (FASTQ, may be gzipped)",
     )
     parser.add_argument(
-        "-2", "-r", "--right", "--r2",
+        "-2",
+        "-r",
+        "--right",
+        "--r2",
         dest="right",
         metavar="R2",
         help="Right/R2 read file for paired-end (FASTQ, may be gzipped)",
@@ -647,16 +653,90 @@ def _add_pipeline_tuning_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+class _LeftReadsAction(argparse.Action):
+    """Store ``run-all -1``: the first FASTQ in ``left``, all in ``reads``.
+
+    ``left`` stays a string, as before; long reads take several FASTQs,
+    short reads one.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, "left", values[0])
+        setattr(namespace, "reads", list(values))
+
+
+def _add_long_read_args(
+    parser: argparse.ArgumentParser, *, single_sample: bool
+) -> None:
+    """``--read-type`` and the long-read-only options of run-all/run-batch.
+
+    A long-read type runs lr-align ... lr-export (+ lr-absence with
+    ``--repeatmasker``) instead of the short-read steps; see
+    :mod:`RelocaTE3.longread.run`.
+    """
+    from RelocaTE3.longread.consensus import ENGINES
+    from RelocaTE3.samples import READ_TYPES
+
+    lr = parser.add_argument_group(
+        "Read type and long reads (--read-type ont, ont-hq, hifi or clr)"
+    )
+    lr.add_argument(
+        "--read-type",
+        dest="read_type",
+        choices=READ_TYPES,
+        default="short",
+        help="Read type: short (the short-read pipeline) or a long-read type, "
+        "which runs the long-read stages lr-align ... lr-export (lr-absence "
+        "too with --repeatmasker). Options of the other read type are refused"
+        + ("" if single_sample else "; a sheet's read_type column wins per row"),
+    )
+    if single_sample:
+        lr.add_argument(
+            "--bam",
+            default=None,
+            metavar="BAM",
+            help="Long reads only: an existing coordinate-sorted, indexed "
+            "BAM/CRAM of the reads on --genome-fasta, linked instead of "
+            "aligning -1 (give one of -1 and --bam)",
+        )
+    lr.add_argument(
+        "--family-map",
+        dest="family_map",
+        default=None,
+        metavar="TSV",
+        help="Long reads only: annotation-name -> TE-library-family map for "
+        "the --repeatmasker annotation (lr-place, lr-absence, lr-export)",
+    )
+    lr.add_argument(
+        "--consensus-engine",
+        dest="consensus_engine",
+        choices=ENGINES,
+        default="auto",
+        help="Long reads only: consensus engine of lr-place",
+    )
+    lr.add_argument(
+        "--min-depth",
+        dest="min_depth",
+        type=int,
+        default=None,
+        help="Long reads only: minimum reads at a site to genotype it "
+        "(lr-genotype, lr-absence; default: theirs, 5)",
+    )
+
+
 def _menu_run_all(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Arguments for the 'run-all' subcommand (whole pipeline, one command)."""
     parser.add_argument(
         "-1",
         "--left",
         "--r1",
-        required=True,
+        nargs="+",
+        action=_LeftReadsAction,
         dest="left",
         metavar="R1",
-        help="Left/R1 read file (FASTQ, may be gzipped)",
+        help="Left/R1 read file (FASTQ, may be gzipped); required for "
+        "--read-type short, which takes one file. A long-read type takes one "
+        "or more FASTQs here (or --bam)",
     )
     parser.add_argument(
         "-2",
@@ -689,8 +769,9 @@ def _menu_run_all(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
 
     _add_pipeline_tuning_args(parser)
+    _add_long_read_args(parser, single_sample=True)
     _add_common_args(parser)
-    parser.set_defaults(func=cmd_run_all)
+    parser.set_defaults(func=cmd_run_all, reads=None)
     return parser
 
 
@@ -701,7 +782,8 @@ def _menu_run_batch(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--samples",
         metavar="SHEET",
         help="CSV/TSV sample sheet with columns sample_id,r1_fq[,r2_fq] and "
-        "optional per-row te_library / reference_genome / repeatmasker overrides",
+        "optional per-row te_library / reference_genome / repeatmasker / "
+        "read_type overrides (an empty read_type means --read-type)",
     )
     source.add_argument(
         "--fq-dir",
@@ -751,6 +833,7 @@ def _menu_run_batch(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="Continue after a sample fails instead of stopping at the first one",
     )
     _add_pipeline_tuning_args(parser)
+    _add_long_read_args(parser, single_sample=False)
     _add_common_args(parser)
     parser.set_defaults(func=cmd_run_batch)
     return parser
@@ -1245,8 +1328,92 @@ def cmd_annotate_ref(args: argparse.Namespace) -> int:
     return 0
 
 
+# run-all options by read type (argparse dests). Every run-all option is in
+# exactly one set (tests/run_all_read_type_test.py). A value other than the
+# option's default counts as given; an option of the other read type is
+# refused before any work (proposal decision 6).
+SHARED_DESTS = frozenset({
+    "left", "te_library", "genome_fasta", "name", "outdir", "threads",
+    "target", "te_name", "repeatmasker", "read_type",
+})  # fmt: skip
+SHORT_ONLY_DESTS = frozenset({
+    "right", "te_aligner", "te_opts", "minimum_match_length",
+    "minimum_trimmed_length", "mismatch_allowance", "genome_aligner",
+    "genome_opts", "tsd", "insert_size", "distance", "min_mapq",
+    "require_both_junctions", "genotype", "genotype_bam", "excision",
+    "bcftools",
+})  # fmt: skip
+LONG_ONLY_DESTS = frozenset({"bam", "family_map", "consensus_engine", "min_depth"})
+
+
+def _option_defaults(menu) -> dict[str, tuple[object, str]]:
+    """``dest -> (default, "-x/--long")`` for the options of one subcommand."""
+    parser = argparse.ArgumentParser(add_help=False)
+    menu(parser)
+    return {
+        a.dest: (a.default, "/".join(a.option_strings))
+        for a in parser._actions
+        if a.option_strings
+    }
+
+
+def _given(args: argparse.Namespace, dests, defaults) -> list[str]:
+    """Return the options in ``dests`` not at their default, in parser order."""
+    return [
+        flags
+        for dest, (default, flags) in defaults.items()
+        if dest in dests and getattr(args, dest, default) != default
+    ]
+
+
+def _refuse_other_read_type(read_type: str, short: list[str], long_: list[str]) -> None:
+    if read_type != "short" and short:
+        raise ValueError(
+            f"short-read options are not used with --read-type {read_type}: "
+            f"{', '.join(short)}"
+        )
+    if read_type == "short" and long_:
+        raise ValueError(
+            "long-read options need a long-read --read-type (ont, ont-hq, hifi, "
+            f"clr), not --read-type short: {', '.join(long_)}"
+        )
+
+
+def _check_run_all_read_type(args: argparse.Namespace) -> None:
+    """Refuse options of the other read type and check the read inputs."""
+    read_type = getattr(args, "read_type", "short")
+    defaults = _option_defaults(_menu_run_all)
+    _refuse_other_read_type(
+        read_type,
+        _given(args, SHORT_ONLY_DESTS, defaults),
+        _given(args, LONG_ONLY_DESTS, defaults),
+    )
+    reads = getattr(args, "reads", None)
+    if read_type == "short":
+        if not args.left:
+            raise ValueError("run-all: -1/--left is required for --read-type short")
+        if reads is not None and len(reads) > 1:
+            raise ValueError(
+                "run-all: --read-type short takes one -1/--left FASTQ "
+                f"(got {len(reads)}); give the mate with -2/--right"
+            )
+        return
+    have_reads = bool(reads or args.left)
+    if have_reads == bool(getattr(args, "bam", None)):
+        raise ValueError(
+            f"run-all --read-type {read_type}: give -1/--left FASTQ(s) or --bam"
+            + (", not both" if have_reads else "")
+        )
+    if getattr(args, "family_map", None) and not args.repeatmasker:
+        raise ValueError("run-all: --family-map needs --repeatmasker")
+
+
 def cmd_run_all(args: argparse.Namespace) -> int:
     """Run the whole pipeline for one sample with a single command.
+
+    ``--read-type`` other than ``short`` runs the long-read stages instead
+    (:func:`RelocaTE3.longread.run.run_long_read_sample`); options of the
+    other read type are refused before any work.
 
     This is deliberately a thin orchestrator over the *same* ``cmd_*`` handlers
     the staged workflow uses (``index-genome`` -> ``run`` -> ``align-genome`` ->
@@ -1260,6 +1427,12 @@ def cmd_run_all(args: argparse.Namespace) -> int:
     Wrapping the latter would give a one-command mode that quietly produces
     different numbers from the documented workflow, so we compose the former.
     """
+    _check_run_all_read_type(args)
+    if getattr(args, "read_type", "short") != "short":
+        from RelocaTE3.longread import run as lr_run
+
+        return lr_run.run_long_read_sample(args)
+
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     verbose = args.verbose
@@ -1431,19 +1604,48 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
         if args.samples
         else discover_fastq_dir(args.fq_dir)
     )
+
+    def _read_type(sample) -> str:
+        return sample.read_type or args.read_type
+
+    def _is_long(sample) -> bool:
+        return _read_type(sample) != "short"
+
+    # The global flags apply to the rows of their read type; refuse only the
+    # ones no row can use (a long-read row never sees a short-read flag).
+    defaults = _option_defaults(_menu_run_batch)
+    _refuse_other_read_type(
+        "short" if not any(map(_is_long, samples)) else "long-read",
+        (
+            []
+            if not all(map(_is_long, samples))
+            else _given(args, SHORT_ONLY_DESTS, defaults)
+        ),
+        _given(args, LONG_ONLY_DESTS, defaults),
+    )
+
     root = Path(args.outdir)
     root.mkdir(parents=True, exist_ok=True)
     logger.info("run-batch: %d sample(s)", len(samples))
 
     def _plan(sample):
-        """Per-sample Namespace: sheet overrides win over the global flags."""
+        """Build one sample's Namespace.
+
+        Sheet overrides win over the global flags; the other read type's
+        flags are reset to their defaults.
+        """
         values = vars(args).copy()
         for key in ("samples", "fq_dir", "jobs", "force", "keep_going"):
             values.pop(key, None)
+        other = SHORT_ONLY_DESTS if _is_long(sample) else LONG_ONLY_DESTS
+        for dest in other & values.keys():
+            values[dest] = defaults[dest][0]
         values.update(
             name=sample.name,
             left=sample.r1,
             right=sample.r2,
+            reads=[sample.r1],
+            read_type=_read_type(sample),
             outdir=str(root / sample.name),
             te_library=sample.te_library or args.te_library,
             genome_fasta=sample.genome or args.genome_fasta,
@@ -1454,13 +1656,17 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     genotyping = bool(args.genotype or args.genotype_bam)
 
     def _already_done(sample) -> bool:
-        """The nonref table exists; with genotyping, also a characterized table
-        not older than it (a crashed earlier batch can leave it missing or stale)."""
+        """Return True when the sample's results are complete.
+
+        The nonref table exists; with genotyping (always for long reads),
+        also a characterized table not older than it (a crashed earlier batch
+        can leave it missing or stale).
+        """
         stem = root / sample.name / "results" / f"{args.target}.{args.te_name}"
         table = Path(f"{stem}.all_nonref_insert.txt")
         if not (table.is_file() and table.stat().st_size > 0):
             return False
-        if not genotyping:
+        if not (genotyping or _is_long(sample)):
             return True
         characterized = Path(f"{stem}.all_nonref_insert.characTErized.txt")
         if not characterized.is_file():
@@ -1525,11 +1731,16 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     if not failures or args.keep_going:
         # Every sample not failed in this run: re-run ones and ones skipped as
         # already complete, so a resumed batch still gets the whole cohort.
+        # Long-read samples are always genotyped; short-read ones only with
+        # --genotype/--genotype-bam.
         failed = {name for name, _ in failures}
+        cohort = [
+            s.name
+            for s in samples
+            if s.name not in failed and (genotyping or _is_long(s))
+        ]
         try:
-            _batch_cohort(
-                args, root, [s.name for s in samples if s.name not in failed], genotyping
-            )
+            _batch_cohort(args, root, cohort, genotyping or any(map(_is_long, samples)))
         except Exception as err:  # noqa: BLE001 - reported with the sample failures
             cohort_failed = True
             logger.error("run-batch: cohort step failed: %s", err)
@@ -1558,7 +1769,11 @@ def cmd_sample_stats(args: argparse.Namespace) -> int:
     from RelocaTE3.sample_stats import write_sample_stats
 
     out = write_sample_stats(
-        args.sample_dir, args.name, args.output, target=args.target, te_name=args.te_name
+        args.sample_dir,
+        args.name,
+        args.output,
+        target=args.target,
+        te_name=args.te_name,
     )
     logger.info("sample-stats: %s -> %s", args.name, out)
     return 0
@@ -1611,9 +1826,7 @@ def _batch_cohort(
             ", ".join(missing),
         )
     rc = cmd_cohort(
-        argparse.Namespace(
-            inputs=tables, outdir=str(cohort_dir), verbose=args.verbose
-        )
+        argparse.Namespace(inputs=tables, outdir=str(cohort_dir), verbose=args.verbose)
     )
     if rc != 0:
         raise RuntimeError(f"run-batch: cohort failed with exit code {rc}")
