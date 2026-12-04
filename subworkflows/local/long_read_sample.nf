@@ -2,11 +2,14 @@
  * LONG_READ_SAMPLE: the stages of `relocaTE3 run-all --read-type
  * {ont,ont-hq,hifi,clr}`, one task each (src/RelocaTE3/longread/run.py).
  *
- *   LR_ALIGN -> LR_SIGNATURES -> LR_CLUSTER -> LR_ANNOTATE -> LR_CALL
- *            -> LR_PLACE -> LR_GENOTYPE -> [LR_ABSENCE] -> LR_EXPORT
+ *   LR_ALIGN -> LR_SIGNATURES -> LR_CLUSTER, LR_ANNOTATE -> LR_CALL
+ *            -> LR_PLACE -> LR_GENOTYPE -> LR_EXPORT
+ *      |                                       ^
+ *      +-------------> [LR_ABSENCE] -----------+
  *   (LR_CLUSTER and LR_ANNOTATE both read the signatures and run in
  *    parallel; LR_ABSENCE, only with an annotation, reads the alignment and
- *    runs beside the calling stages)
+ *    runs beside the calling stages, not between them: only LR_EXPORT
+ *    waits for its table)
  *
  * With an annotation (params.long_read_ref_te_annotation, else
  * params.repeatmasker: RepeatMasker .out, GFF3 or BED)

@@ -176,7 +176,8 @@ def reportComment() {
  * keeping sheet order (groupBy keeps the first-seen order of keys and the
  * order of rows within a key). The rows of a sample must share read_type.
  * Short-read rows must agree on single- vs paired-end and on genotype_bam;
- * long-read rows give FASTQs (one per row, all joined) or one bam row. A
+ * long-read rows give FASTQs (one per row, all joined, none listed twice:
+ * its reads would be counted twice) or one bam row. A
  * given genotype_bam or bam needs its index next to it. assets/schema_input.json
  * has the per-row rules (fastq_2/genotype_bam short only, bam long only,
  * exactly one of fastq_1/bam per long-read row). Called on the list in
@@ -235,7 +236,12 @@ def groupLongReads(meta, lanes) {
         genotypeBamIndex(id, bam, 'bam')
         return [ meta, [], [], bam ]
     }
-    return [ meta, lanes.collect { row -> row[1] }, [], [] ]
+    def fastqs = lanes.collect { row -> row[1] }
+    def repeated = fastqs.countBy { f -> f.toString() }.findAll { _f, n -> n > 1 }.keySet()
+    if (repeated) {
+        error("Sample '${id}' (read_type ${meta.read_type}): its sample-sheet rows list ${repeated.join(', ')} more than once; give each FASTQ once")
+    }
+    return [ meta, fastqs, [], [] ]
 }
 
 /*

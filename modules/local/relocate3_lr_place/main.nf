@@ -14,6 +14,11 @@
  * params.ref_te_family_map
  * (passed only with an annotation, as run-all does).
  *
+ * versions.yml records both consensus engines (pyabpoa, pyspoa: which one
+ * --consensus-engine auto picked is in the sites table's schema line) from
+ * their package metadata, without importing pyabpoa, whose import can crash
+ * on CPUs without AVX2 (RelocaTE3.longread.consensus).
+ *
  * Input:  [ meta, calls, clusters, signatures ]
  *         [ genome, [ genome index files ] ]
  *         TE library FASTA
@@ -61,6 +66,10 @@ process RELOCATE3_LR_PLACE {
     cat <<-END_VERSIONS > versions.yml
     "${task.process}":
         relocate3: \$(relocaTE3 --version)
+        minimap2: \$(minimap2 --version)
+        pysam: \$(python -c "from importlib.metadata import version; print(version('pysam'))" 2>/dev/null || echo 'not installed')
+        pyabpoa: \$(python -c "from importlib.metadata import version; print(version('pyabpoa'))" 2>/dev/null || echo 'not installed')
+        pyspoa: \$(python -c "from importlib.metadata import version; print(version('pyspoa'))" 2>/dev/null || echo 'not installed')
     END_VERSIONS
     """
 

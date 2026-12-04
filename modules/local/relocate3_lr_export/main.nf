@@ -14,11 +14,18 @@
  * table, results/<target>.<te_name>.ref_absence.txt: the names the
  * short-read path writes, so the cohort reads both alike.
  *
- * TMPDIR is left as the executor sets it, unlike the other modules: the
- * only temporary file is the reference TE BED, which lr-export writes in a
- * tempfile directory when its path in the task directory matches the
- * short-read RepeatMasker name hint ('rm', '.out' or 'repeatmasker'); a
- * TMPDIR inside the task directory would match again.
+ * TMPDIR is left as the executor sets it, unlike the other modules. The
+ * only temporary file is the reference TE BED. lr-export runs with
+ * -o results (relative), so the path it checks against the short-read
+ * RepeatMasker name hint ('rm', '.out' or 'repeatmasker', case-insensitive)
+ * is results/.<target>.<te_name>.lr-export.partial/ref_te_copies.bed: the
+ * task's work directory is not part of it, so a work path containing "rm"
+ * or ".out" is safe. Only when target or te_name contain the hint does
+ * lr-export fall back to a tempfile.mkdtemp directory, and if that absolute
+ * temporary path matches too it raises a ValueError. With
+ * TMPDIR="${PWD}" the temporary path would be inside the work directory
+ * and fail whenever the work path contains the hint; the executor's TMPDIR
+ * (e.g. /tmp) avoids failing in that case.
  *
  * Input:  [ meta, genotypes, ref_absence table or [] ]
  *         [ genome, [ genome index files ] ]

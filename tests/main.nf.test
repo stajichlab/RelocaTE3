@@ -518,6 +518,8 @@ nextflow_pipeline {
             "m,R1,,,hifi,\nm,,,,hifi,BAM\n", ["Sample 'm'", 'bam']],
         'a long-read sample with two bam rows': [
             "m,,,,hifi,BAM\nm,,,,hifi,BAM2\n", ["Sample 'm'", 'bam']],
+        'a long-read sample listing one FASTQ twice': [
+            "m,R1,,,hifi,\nm,R2,,,hifi,\nm,R1,,,hifi,\n", ["Sample 'm'", 'more than once', 'MSU7.Chr3_2M.ALL_reads_6X_100_500_1.fq.gz']],
         'a long-read bam without its index': [
             "m,,,,hifi,NOIDX\n", ["Sample 'm'", 'noindex.bam.bai']],
     ].each { label, spec ->

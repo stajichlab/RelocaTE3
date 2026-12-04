@@ -46,6 +46,7 @@ process RELOCATE3_LR_GENOTYPE {
     cat <<-END_VERSIONS > versions.yml
     "${task.process}":
         relocate3: \$(relocaTE3 --version)
+        pysam: \$(python -c "from importlib.metadata import version; print(version('pysam'))" 2>/dev/null || echo 'not installed')
     END_VERSIONS
     """
 

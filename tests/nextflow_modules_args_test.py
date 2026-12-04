@@ -349,11 +349,35 @@ def test_long_read_module_writes_versions(step):
     assert "versions.yml" in script and "relocaTE3 --version" in script
 
 
+#: Tools (besides relocate3) each long-read module's versions.yml records:
+#: the external programs and libraries its stage calls.
+LR_VERSIONS = {
+    "lr-align": ("minimap2", "samtools"),
+    "lr-annotate": ("minimap2",),
+    "lr-place": ("minimap2", "pysam", "pyabpoa", "pyspoa"),
+    "lr-genotype": ("pysam",),
+    "lr-absence": ("pysam",),
+}
+
+
+@pytest.mark.parametrize("step", sorted(LR_VERSIONS))
+def test_long_read_module_records_its_tool_versions(step):
+    script = _script_block(LR_STAGE_MODULE[step])
+    versions = script[script.index("END_VERSIONS") :]
+    for tool in LR_VERSIONS[step]:
+        assert re.search(rf"(?m)^\s*{tool}: ", versions), (step, tool)
+
+
 @pytest.mark.parametrize("step", sorted(set(LR_STAGE_MODULE) - {"lr-export"}))
 def test_long_read_module_keeps_temporary_files_in_the_task_directory(step):
-    # lr-export is the exception: its only temporary file (the reference TE
-    # BED) falls back to tempfile when the task path matches the RepeatMasker
-    # name hint, and that fallback must not be the task path again.
+    # lr-export is the exception: its only temporary file is the reference TE
+    # BED, checked against the RepeatMasker name hint at the relative path
+    # results/.<target>.<te_name>.lr-export.partial/ref_te_copies.bed (the
+    # work directory is not part of it). Only when target or te_name contain
+    # the hint does it fall back to a tempfile directory, and it raises a
+    # ValueError if that path matches too; a TMPDIR in the work directory
+    # would fail whenever the work path contains "rm" or ".out", so TMPDIR
+    # is left to the executor.
     script = _script_block(LR_STAGE_MODULE[step])
     lines = [ln.strip() for ln in script.splitlines()]
     assert 'export TMPDIR="\\${PWD}"' in lines, LR_STAGE_MODULE[step]

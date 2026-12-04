@@ -605,6 +605,15 @@ Outputs
    Chunk files of the BLAT scatter, merged lanes and the genome index are not
    published.
 
+   Long-read samples get the same ``results/`` files plus the long-read stage
+   tables in ``longread/``, as ``run-all --read-type`` writes them, except the
+   ``timing.tsv`` files (each task would write its own and overwrite the
+   others): per-stage time is in Nextflow's ``execution_trace.txt`` and
+   ``execution_report.html`` under ``pipeline_info/``. Long-read samples appear
+   in the MultiQC report only through the cohort summary (calls per sample
+   and genotype class); the per-sample count table covers short-read samples
+   only.
+
 ``cohort/``
    The ``relocaTE3 cohort`` outputs over every characterized sample:
    ``cohort.characTErized.txt`` (all rows), ``cohort.genotype_matrix.tsv``

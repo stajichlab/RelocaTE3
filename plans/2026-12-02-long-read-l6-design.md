@@ -18,6 +18,7 @@ command, side by side with short-read samples, into one cohort.
 | Scope | L6 = Nextflow + `run-all`/`run-batch --read-type` only. Real-data validation (the lab's ONT lines, NB, parents, RILs) and comparison with other TE callers are NOT RelocaTE3 work: they belong in `relocate-benchmark`, together with the final large R2 / R3 / other-tools benchmark and its dashboard (calls, memory, run time) before the first release |
 | Structure | Approach A: a long-read subworkflow with one module per stage; the main workflow branches samples by `read_type`; both paths feed the same `cohort` and MultiQC. Rejected: one `run-all` module per sample (coarse resume and resources); a separate long-read entry workflow (no mixed cohorts) |
 | CI test data | A tiny long-read fixture (~100 kb Chr3 slice, a few insertions, one deleted reference copy, HiFi + ONT-HQ ~10x, a few MB) built with the simulate_data toolkit in make_simulation_new and COPIED into `tests/data/longread_tiny/`, so CI runs the long-read test profile |
+| Long-read annotation parameter (decided 2026-12-04, maintainer) | KEEP `long_read_ref_te_annotation`. Why: short-read find-reference reads only a RepeatMasker `.out`; the committed Chr3 `.out` lacks TE110814 (the fixture's deleted copy), and the full annotation exists only as GFF3, so one `repeatmasker` value cannot serve both read types. Optional: without it long-read samples fall back to `repeatmasker`. Pipeline-only: `run-all` runs one read type, so its `--repeatmasker` can point straight at a GFF3 |
 
 ## Sample sheet and parameters
 
@@ -33,6 +34,12 @@ command, side by side with short-read samples, into one cohort.
   `ref_te_boundary` flag and is passed to `lr-export`); new
   `ref_te_family_map` (optional), `consensus_engine` (default `auto`). All
   in `nextflow_schema.json`, kept in step with the CLI by the schema test.
+- `long_read_ref_te_annotation` (pipeline-only, optional; kept by
+  maintainer decision 2026-12-04, see Decisions): the long-read samples'
+  reference TE annotation (RepeatMasker `.out`, GFF3 or BED), in place of
+  `repeatmasker`, which short-read find-reference reads as `.out` only.
+  Unset: long-read samples use `repeatmasker`. `run-all` has no such option:
+  it runs one read type, so its `--repeatmasker` can be a GFF3.
 
 ## CLI
 

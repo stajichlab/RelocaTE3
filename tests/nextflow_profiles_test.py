@@ -254,3 +254,33 @@ def test_test_longread_profile():
     assert by_id["hifi_tiny"]["read_type"] == "hifi"
     assert by_id["onthq_tiny"]["read_type"] == "ont-hq"
     assert by_id["chr3"]["read_type"] == "short"
+
+
+def test_test_longread_profile_extends_test():
+    """test_longread includes conf/test.config and overrides only the sheet,
+    the outdir and the long-read annotation: every other setting is the test
+    profile's."""
+    text = (ROOT / "conf" / "test_longread.config").read_text()
+    assert re.search(r"(?m)^\s*includeConfig\s+'test\.config'\s*$", text)
+    base = _config("test,pixi")
+    longread = _config("test_longread,pixi")
+    differs = {k for k in set(base) | set(longread) if base.get(k) != longread.get(k)}
+    assert differs == {
+        "params.input",
+        "params.outdir",
+        "params.long_read_ref_te_annotation",
+    }
+
+
+def test_lr_align_memory_grows_with_the_attempt():
+    """lr-align (minimap2 + samtools sort of a whole long-read sample) asks for
+    16 GB per attempt, more than its label (process_high, 8 GB); a profile's
+    resourceLimits still caps it."""
+    cfg = _config("pixi")
+    assert (
+        cfg["process.'withName:RELOCATE3_LR_ALIGN'.memory"]
+        == "{ 16.GB * task.attempt }"
+    )
+    assert cfg["process.'withLabel:process_high'.memory"] == "{ 8.GB * task.attempt }"
+    limits = _config("test_longread,pixi")
+    assert limits["process.resourceLimits.memory"] == "'8 GB'"

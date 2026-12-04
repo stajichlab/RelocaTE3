@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- **Long reads in the Nextflow pipeline**: sample-sheet rows with
+  `read_type` `ont`, `ont-hq`, `hifi` or `clr` give long reads (FASTQ rows, or
+  one BAM/CRAM in the new `bam` column) and run the long-read stages, one task
+  per `relocaTE3 lr-*` stage, beside short-read samples; all samples join one
+  cohort. New parameters `long_read_ref_te_annotation`, `ref_te_family_map`,
+  `consensus_engine` and `long_read_min_depth`; new `test_longread` profile.
+
+### Changed
+
+- Short-read `-resume` caches from runs before long-read support are not
+  reused: every task's `meta` now carries `read_type`, so task hashes change
+  and those tasks run again. Their outputs are unchanged.
+
 ## 0.3.0rc1 — 2026-11-09
 
 First release with the Nextflow pipeline. 0.2.0 stopped at its second
