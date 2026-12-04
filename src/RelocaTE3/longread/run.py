@@ -107,9 +107,13 @@ def _run_stage(stage: Stage, verbose: bool) -> None:
         )
 
 
-def run_stages(stages: list[Stage], verbose: bool) -> None:
-    """Skip done stages until one is not done, then run it and every later one."""
-    redo = False
+def run_stages(stages: list[Stage], verbose: bool, force: bool = False) -> None:
+    """Skip done stages until one is not done, then run it and every later one.
+
+    With ``force`` (run-batch ``--force``) no stage counts as done: every
+    stage removes its earlier outputs and runs again.
+    """
+    redo = force
     previous: Stage | None = None
     for stage in stages:
         if not redo and stage.marker.is_file():
@@ -124,6 +128,50 @@ def run_stages(stages: list[Stage], verbose: bool) -> None:
         redo = True
         _run_stage(stage, verbose)
         previous = stage
+
+
+def stages_done(stages: list[Stage]) -> bool:
+    """Return True when every stage is done (a rerun would skip them all).
+
+    Every marker exists and none is older than the previous stage's marker.
+    """
+    previous: Stage | None = None
+    for stage in stages:
+        if not stage.marker.is_file():
+            return False
+        if previous is not None and _mtime(stage.marker) < _mtime(previous.marker):
+            return False
+        previous = stage
+    return True
+
+
+#: Directories only the short-read run-all writes under its ``--outdir``.
+SHORT_READ_DIRS = ("te_containing", "flanking", "genome_aln")
+
+
+def _refuse_short_read_outdir(args: argparse.Namespace, stages: list[Stage]) -> None:
+    """Refuse an ``--outdir`` that holds short-read results and no long-read run.
+
+    The rerun cascade removes lr-export's ``results/`` files, which carry the
+    short-read names; without this check a long-read run into a short-read
+    sample's ``--outdir`` would delete that sample's short-read calls.
+    """
+    outdir = Path(args.outdir)
+    lrdir = outdir / "longread"
+    ours = any(os.path.lexists(p) for st in stages for p in st.outputs
+               if p.parent == lrdir)  # fmt: skip
+    if ours:
+        return
+    results = outdir / "results"
+    found = sorted(results.glob(f"{args.target}.{args.te_name}.*"))
+    found += [outdir / d for d in SHORT_READ_DIRS if (outdir / d).exists()]
+    if found:
+        raise FileExistsError(
+            f"run-all --read-type {args.read_type}: {outdir} holds short-read "
+            f"results ({found[0]}) and no long-read run; the long-read stages "
+            "write the same results/ file names and would remove them. Use one "
+            "--outdir per read type"
+        )
 
 
 def plan_stages(args: argparse.Namespace) -> list[Stage]:
@@ -244,8 +292,10 @@ def run_long_read_sample(args: argparse.Namespace) -> int:
                 f"run-all: --bam {bam} is lr-align's own output; give the "
                 "original BAM/CRAM (lr-align links it there)"
             )
-    log.info("run-all: long reads (%s) for %s into %s", args.read_type, args.name,
-             args.outdir)  # fmt: skip
-    run_stages(stages, getattr(args, "verbose", False))
+    _refuse_short_read_outdir(args, stages)
+    force = bool(getattr(args, "force", False))
+    log.info("run-all: long reads (%s) for %s into %s%s", args.read_type, args.name,
+             args.outdir, " (--force: every stage reruns)" if force else "")  # fmt: skip
+    run_stages(stages, getattr(args, "verbose", False), force=force)
     log.info("run-all: complete; results under %s", Path(args.outdir) / "results")
     return 0

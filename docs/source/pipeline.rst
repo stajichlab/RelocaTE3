@@ -668,7 +668,10 @@ Outputs
    ``execution_report.html`` under ``pipeline_info/``. Long-read samples appear
    in the MultiQC report only through the cohort summary (calls per sample
    and genotype class); the per-sample count table covers short-read samples
-   only.
+   only. For a sheet row with a ``bam``, the published lr-align output is a
+   link to the user's file; when inputs are staged by copy (``stageInMode
+   copy``, cloud executors) it points into ``work/`` and breaks after
+   ``nextflow clean``.
 
 ``cohort/``
    The ``relocaTE3 cohort`` outputs over every characterized sample:

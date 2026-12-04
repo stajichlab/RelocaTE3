@@ -826,7 +826,8 @@ def _menu_run_batch(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Re-run samples that already have a results table",
+        help="Re-run samples that already have a results table (a long-read "
+        "sample reruns every stage)",
     )
     parser.add_argument(
         "--keep-going",
@@ -1690,6 +1691,9 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
         values = vars(args).copy()
         for key in ("samples", "fq_dir", "jobs", "force", "keep_going"):
             values.pop(key, None)
+        # Short-read run-all reruns every step anyway; the long-read stages
+        # skip done ones, so --force has to reach them.
+        values["force"] = bool(args.force and _is_long(sample))
         other = SHORT_ONLY_DESTS if _is_long(sample) else LONG_ONLY_DESTS
         for dest in other & values.keys():
             values[dest] = defaults[dest][0]
@@ -1711,15 +1715,23 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     def _already_done(sample) -> bool:
         """Return True when the sample's results are complete.
 
-        The nonref table exists; with genotyping (always for long reads),
-        also a characterized table not older than it (a crashed earlier batch
-        can leave it missing or stale).
+        Long reads: every long-read stage is done (its marker exists, not
+        older than the previous stage's; lr-align's marker is
+        ``longread/<sample>.lr.meta.tsv``), so stale short-read results do
+        not count and a sample with zero calls (an empty nonref table) does.
+        Short reads: the nonref table exists; with genotyping, also a
+        characterized table not older than it (a crashed earlier batch can
+        leave it missing or stale).
         """
+        if _is_long(sample):
+            from RelocaTE3.longread import run as lr_run
+
+            return lr_run.stages_done(lr_run.plan_stages(_plan(sample)))
         stem = root / sample.name / "results" / f"{args.target}.{args.te_name}"
         table = Path(f"{stem}.all_nonref_insert.txt")
         if not (table.is_file() and table.stat().st_size > 0):
             return False
-        if not (genotyping or _is_long(sample)):
+        if not genotyping:
             return True
         characterized = Path(f"{stem}.all_nonref_insert.characTErized.txt")
         if not characterized.is_file():
@@ -2260,7 +2272,8 @@ def build_parser() -> argparse.ArgumentParser:
             "sheet or a directory of paired FASTQs, one 'run-all' per sample into "
             "<outdir>/<sample>. Resumable: samples with a results table (and, with "
             "--genotype or --genotype-bam, a characterized table not older than it) "
-            "are skipped unless --force. With --genotype or --genotype-bam, also "
+            "are skipped unless --force; a long-read sample is skipped when every "
+            "stage is done. With --genotype or --genotype-bam, also "
             "writes <outdir>/cohort/ via 'relocaTE3 cohort' from every sample that "
             "did not fail, including ones skipped as complete; exits non-zero if "
             "that cohort step fails. Sample names may not be 'cohort' or contain '='.",

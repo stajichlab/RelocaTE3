@@ -326,14 +326,14 @@ def test_run_batch_long_row_is_done_only_with_its_characterized_table(
 ) -> None:
     seen = []
     monkeypatch.setattr(cli, "cmd_run_all", lambda a: seen.append(a.name) or 0)
-    results = tmp_path / "out" / "L" / "results"
-    results.mkdir(parents=True)
-    (results / "ALL.repeat.all_nonref_insert.txt").write_text("x\n")
+    monkeypatch.setattr(cli, "_batch_cohort", lambda *a: None)
+    markers = _all_markers(tmp_path)
+    characterized = markers[-1]
+    assert characterized.name == "ALL.repeat.all_nonref_insert.characTErized.txt"
+    characterized.unlink()
     assert _batch(tmp_path, [("L", "hifi")]) == 0
     assert seen == ["L"]
-    (results / "ALL.repeat.all_nonref_insert.characTErized.txt").write_text(
-        CHARACTERIZED_HEADER + "\n"
-    )
+    _all_markers(tmp_path)
     seen.clear()
     assert _batch(tmp_path, [("L", "hifi")]) == 0
     assert seen == []
@@ -723,3 +723,134 @@ def test_run_batch_jobs_2_with_long_rows(tmp_path: Path, monkeypatch) -> None:
                   "--jobs", "2") == 0  # fmt: skip
     assert sorted(seen) == [("A", "hifi", False), ("B", "ont", False),
                             ("C", "short", False)]  # fmt: skip
+
+
+# --- final-review fixes: mixed outdir, --force, done check ----------------------
+
+
+@pytest.mark.parametrize("short_file", ["results/ALL.repeat.all_nonref_insert.txt",
+                                        "flanking/S.te_repeat.flankingReads.fq"])  # fmt: skip
+def test_long_read_run_refuses_an_outdir_with_short_read_results(
+    tmp_path: Path, caplog, monkeypatch, short_file: str
+) -> None:
+    monkeypatch.setattr("RelocaTE3.longread.run.run_stages",
+                        lambda *a: pytest.fail("ran"))  # fmt: skip
+    path = tmp_path / "out" / short_file
+    path.parent.mkdir(parents=True)
+    path.write_text("short-read call\n")
+    assert _run_all(tmp_path, "--read-type", "hifi") == 1
+    assert "short-read results" in caplog.text
+    assert "one --outdir per read type" in caplog.text
+    assert path.read_text() == "short-read call\n"
+
+
+def test_long_read_rerun_with_its_own_stage_outputs_is_not_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ran = []
+    monkeypatch.setattr("RelocaTE3.longread.run.run_stages",
+                        lambda stages, verbose, force=False: ran.append(len(stages)))  # fmt: skip
+    out = tmp_path / "out"
+    (out / "results").mkdir(parents=True)
+    (out / "results" / "ALL.repeat.all_nonref_insert.txt").write_text("x\n")
+    (out / "longread").mkdir()
+    (out / "longread" / "S.signatures.tsv.gz").write_text("x")  # sidecar lost
+    assert _run_all(tmp_path, "--read-type", "hifi") == 0
+    assert ran
+
+
+def _stub_stages(tmp_path: Path, log: list[str]) -> list:
+    from RelocaTE3.longread import run as lr_run
+
+    def handler(label: str, marker: Path):
+        def run(_args):
+            log.append(label)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(label)
+            return 0
+
+        return run
+
+    stages = []
+    for label in ("lr-align", "lr-signatures", "lr-export"):
+        marker = tmp_path / f"{label}.done"
+        stages.append(lr_run.Stage(label, marker, (marker,), lambda p: p,
+                                   handler(label, marker), []))  # fmt: skip
+    return stages
+
+
+def test_run_stages_force_reruns_every_stage(tmp_path: Path, caplog) -> None:
+    from RelocaTE3.longread import run as lr_run
+
+    caplog.set_level("INFO")
+    log: list[str] = []
+    stages = _stub_stages(tmp_path, log)
+    lr_run.run_stages(stages, False)
+    assert log == ["lr-align", "lr-signatures", "lr-export"]
+    log.clear()
+    lr_run.run_stages(stages, False)
+    assert log == []  # all done
+    lr_run.run_stages(stages, False, force=True)
+    assert log == ["lr-align", "lr-signatures", "lr-export"]
+    assert f"removing {stages[0].marker}" in caplog.text
+
+
+def test_run_batch_force_reaches_long_read_rows(tmp_path: Path, monkeypatch) -> None:
+    forced = []
+    monkeypatch.setattr("RelocaTE3.longread.run.run_stages",
+                        lambda stages, verbose, force=False: forced.append(force))  # fmt: skip
+    monkeypatch.setattr(cli, "_batch_cohort", lambda *a: None)
+    assert _batch(tmp_path, [("L", "hifi")], "--force") == 0
+    assert _batch(tmp_path, [("L", "hifi")]) == 0
+    assert forced == [True, False]
+
+
+def _all_markers(tmp_path: Path, name: str = "L") -> list[Path]:
+    """Write every long-read stage marker of a run-batch row, oldest first."""
+    import os
+
+    from RelocaTE3.longread import run as lr_run
+
+    args = cli.build_parser().parse_args(
+        ["run-all", "--read-type", "hifi", "-1", str(tmp_path / "a.fq"), "-T",
+         "te.fa", "-g", "g.fa", "-n", name, "-o", str(tmp_path / "out" / name)]
+    )  # fmt: skip
+    markers = [st.marker for st in lr_run.plan_stages(args)]
+    for i, m in enumerate(markers):
+        m.parent.mkdir(parents=True, exist_ok=True)
+        m.write_text("")  # zero calls: lr-export's tables may be empty
+        os.utime(m, ns=(10**18 + i * 10**9, 10**18 + i * 10**9))
+    return markers
+
+
+def test_run_batch_long_row_done_needs_the_long_read_marker(
+    tmp_path: Path, monkeypatch
+) -> None:
+    seen = []
+    monkeypatch.setattr(cli, "cmd_run_all", lambda a: seen.append(a.name) or 0)
+    monkeypatch.setattr(cli, "_batch_cohort", lambda *a: None)
+    # stale short-read results from an earlier short run of the same sample
+    results = tmp_path / "out" / "L" / "results"
+    results.mkdir(parents=True)
+    (results / "ALL.repeat.all_nonref_insert.txt").write_text("x\n")
+    (results / "ALL.repeat.all_nonref_insert.characTErized.txt").write_text(
+        CHARACTERIZED_HEADER + "\n"
+    )
+    assert _batch(tmp_path, [("L", "hifi")]) == 0
+    assert seen == ["L"]
+
+
+def test_run_batch_long_row_with_zero_calls_is_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    seen = []
+    monkeypatch.setattr(cli, "cmd_run_all", lambda a: seen.append(a.name) or 0)
+    monkeypatch.setattr(cli, "_batch_cohort", lambda *a: None)
+    markers = _all_markers(tmp_path)
+    results = tmp_path / "out" / "L" / "results"
+    (results / "ALL.repeat.all_nonref_insert.txt").write_text("")  # no calls
+    assert _batch(tmp_path, [("L", "hifi")]) == 0
+    assert seen == []
+    markers[3].touch()  # lr-annotate newer than lr-call: not done
+    assert _batch(tmp_path, [("L", "hifi")]) == 0
+    assert seen == ["L"]

@@ -153,12 +153,17 @@ older than the previous stage's. The first stage that is not done, and every
 later one, runs again after its earlier outputs are removed (logged).
 Options are not compared: delete a stage's output to redo it with new
 options (for example ``longread/<name>.sites.tsv.gz`` for ``lr-place``).
+An ``-o`` that holds short-read results and no long-read run is refused (the
+long-read ``results/`` files have the same names): use one ``-o`` per read
+type.
 
 ``run-batch``: a ``read_type`` column in the sample sheet sets each row's
 read type (empty: the global ``--read-type``). A long-read row gives one
 FASTQ in ``r1_fq`` and no ``r2_fq``; ``--fq-dir`` is for paired short reads
-only. A global option is refused only if no row can use it. Long-read samples
-always join ``<outdir>/cohort/``; short-read samples only with ``--genotype``
+only. A global option is refused only if no row can use it. A long-read row is
+complete, and skipped, when every stage is done as in the rerun rule above (a
+sample with no calls included); ``--force`` reruns every stage of it.
+Long-read samples always join ``<outdir>/cohort/``; short-read samples only with ``--genotype``
 or ``--genotype-bam``.
 
 .. code-block:: text

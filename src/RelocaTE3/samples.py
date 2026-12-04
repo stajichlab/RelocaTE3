@@ -8,7 +8,9 @@ the ordinary single-sample pipeline one sample at a time.
 Sheet columns follow the schema documented for the planned Nextflow work in
 ``plans/FEATURES.md`` -- ``sample_id, r1_fq, r2_fq`` plus optional per-row
 ``te_library`` / ``reference_genome`` / ``repeatmasker`` overrides -- so a sheet
-written for one entry point works for the other. An optional ``read_type``
+written for one entry point works for the other, except that long-read rows
+with a ``bam`` column or several FASTQs are pipeline-only (run-batch takes one
+long-read FASTQ in ``r1_fq``). An optional ``read_type``
 column (one of :data:`READ_TYPES`; empty means run-batch's ``--read-type``)
 sends a row through the long-read path (no ``r2_fq`` then); sheets without
 it are unchanged.
