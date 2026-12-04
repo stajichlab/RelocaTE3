@@ -100,6 +100,76 @@ Common parameters
 ``-x`` / ``--excision``
     (``characterize``) Also search for excision events that leave a footprint.
 
+Long reads
+----------
+
+``relocaTE3 run-all --read-type {ont,ont-hq,hifi,clr}`` (default ``short``)
+runs the long-read stages for one sample instead of the short-read steps:
+``lr-align`` → ``lr-signatures`` → ``lr-cluster`` → ``lr-annotate`` →
+``lr-call`` → ``lr-place`` → ``lr-genotype`` → [``lr-absence``] →
+``lr-export``. Each stage is also a subcommand (``relocaTE3 lr-align
+--help``, ...).
+
+.. code-block:: bash
+
+   # one or more FASTQs after -1
+   relocaTE3 run-all --read-type hifi \
+     -1 HEG4.hifi.part1.fq.gz HEG4.hifi.part2.fq.gz \
+     -T RiceTE.fa -g reference.fa -n HEG4 -o HEG4_hifi --threads 8 \
+     --repeatmasker reference.fa.RepeatMasker.gff3
+
+   # or an existing sorted, indexed BAM/CRAM of the reads on the genome
+   relocaTE3 run-all --read-type ont --bam HEG4.ont.bam \
+     -T RiceTE.fa -g reference.fa -n HEG4 -o HEG4_ont
+
+Options:
+
+- Shared with short reads: ``-1``, ``-T``, ``-g``, ``-n``, ``-o``,
+  ``--threads``, ``-c/--target``, ``--te-name``, ``--repeatmasker``.
+- Long-read only: ``--bam`` (instead of ``-1``; give one of the two),
+  ``--family-map TSV`` (annotation name → TE-library family; needs
+  ``--repeatmasker``), ``--consensus-engine {auto,abpoa,spoa}`` (``lr-place``;
+  ``auto`` uses abPOA when it runs on the CPU, which needs AVX2, else spoa)
+  and ``--min-depth N`` (``lr-genotype``, ``lr-absence``; default 5).
+- Short-read only, refused with a long-read type: ``-2``, ``--te-aligner``,
+  ``--te-opts``, ``--min-match``, ``--min-trimmed``, ``--mismatch``,
+  ``--genome-aligner``, ``--genome-opts``, ``--tsd``, ``-s/--size``,
+  ``--distance``, ``--min-mapq``, ``--[no-]require-both-junctions``,
+  ``--genotype``, ``--genotype-bam``, ``-x/--excision``, ``--bcftools``.
+  Long-read-only options are refused with ``--read-type short``. An option
+  given at its default value cannot be told from one not given, so it passes.
+- ``--repeatmasker`` is the reference TE annotation: RepeatMasker ``.out``,
+  GFF3 or BED for long reads. With it ``lr-absence`` runs (reference TE copies
+  missing from the sample), ``lr-place`` flags clip-only calls inside or at
+  the ends of a same-family reference copy, and ``lr-export`` keeps one-sided
+  calls at a copy boundary out of the ``.all`` tier.
+- Long-read samples are always genotyped.
+
+Outputs: the stage tables in ``<outdir>/longread/`` and the short-read file
+names in ``<outdir>/results/`` (see :doc:`output`).
+
+Rerun: a stage is skipped when its last-written output exists and is not
+older than the previous stage's. The first stage that is not done, and every
+later one, runs again after its earlier outputs are removed (logged).
+Options are not compared: delete a stage's output to redo it with new
+options (for example ``longread/<name>.sites.tsv.gz`` for ``lr-place``).
+
+``run-batch``: a ``read_type`` column in the sample sheet sets each row's
+read type (empty: the global ``--read-type``). A long-read row gives one
+FASTQ in ``r1_fq`` and no ``r2_fq``; ``--fq-dir`` is for paired short reads
+only. A global option is refused only if no row can use it. Long-read samples
+always join ``<outdir>/cohort/``; short-read samples only with ``--genotype``
+or ``--genotype-bam``.
+
+.. code-block:: text
+
+   sample_id,r1_fq,r2_fq,read_type
+   HEG4,reads/HEG4_R1.fq.gz,reads/HEG4_R2.fq.gz,short
+   HEG4_hifi,reads/HEG4.hifi.fq.gz,,hifi
+
+The Nextflow pipeline takes long-read samples through the ``read_type`` and
+``bam`` sheet columns (:doc:`pipeline`).
+
 Python API
 ----------
 

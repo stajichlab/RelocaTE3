@@ -4,6 +4,22 @@
 
 ### Added
 
+- **Long-read stage commands** (milestones L2–L5b): `relocaTE3 lr-align`,
+  `lr-signatures`, `lr-cluster`, `lr-annotate`, `lr-call`, `lr-place`,
+  `lr-genotype`, `lr-export` (short-read-format files) and `lr-absence`
+  (annotated reference TE copies missing from the sample), for ONT, ONT-HQ,
+  PacBio HiFi and CLR reads. Tested on simulated rice data; real-data
+  validation is in the separate relocate-benchmark repository.
+- **Long reads in one command**: `run-all --read-type {ont,ont-hq,hifi,clr}`
+  (default `short`) runs those stages for one sample from one or more FASTQs
+  (`-1`) or an existing BAM/CRAM (`--bam`), into `<outdir>/longread/` (stage
+  tables) and `<outdir>/results/` (the short-read file names). New long-read
+  options `--bam`, `--family-map`, `--consensus-engine`, `--min-depth`;
+  `--repeatmasker` may be a RepeatMasker `.out`, GFF3 or BED for long reads.
+  Options of the other read type are refused. A rerun skips the stages whose
+  outputs exist and are not older than the previous stage's. `run-batch`
+  takes a `read_type` sheet column (or `--read-type` for all rows); long-read
+  samples always join the cohort.
 - **Long reads in the Nextflow pipeline**: sample-sheet rows with
   `read_type` `ont`, `ont-hq`, `hifi` or `clr` give long reads (FASTQ rows, or
   one BAM/CRAM in the new `bam` column) and run the long-read stages, one task

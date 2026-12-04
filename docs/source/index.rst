@@ -20,6 +20,10 @@ and adds a cohort genotype matrix and a MultiQC report.
 Chr3 2 Mb test data, at the shipped defaults, it recovers 196/200 simulated
 insertions at precision 1.000, the same as RelocaTE2;
 ``tests/acceptance_test.py`` gates this. Validated for paired-end short reads.
+Long reads (ONT, ONT-HQ, PacBio HiFi and CLR) run through
+``run-all --read-type`` and the pipeline (:doc:`usage`, not yet released);
+they are tested on simulated rice data only, and real-data validation lives
+in the separate relocate-benchmark repository.
 
 .. toctree::
    :maxdepth: 2
