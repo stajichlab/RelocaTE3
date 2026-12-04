@@ -1,7 +1,7 @@
 # RelocaTE3
 
 RelocaTE3 identifies transposable element (TE) insertion polymorphisms from
-short-read resequencing data, at single-base resolution, by comparison to a
+short-read (and long-read) resequencing data, at single-base resolution, by comparison to a
 reference genome. It is a modern, pure-Python reimplementation of
 [RelocaTE2](https://github.com/JinfengChen/RelocaTE2) built on `samtools`
 (plus `pysam`), with no Perl. By default it uses the same
@@ -18,8 +18,12 @@ placement, but the aligner for each stage is selectable: `minimap2`, `bwa`,
 > gates this. On the larger simulated rice benchmark it matches RelocaTE2's
 > accuracy. Many samples run through the Nextflow pipeline ("Nextflow
 > pipeline" below). Validated for paired-end short reads; see the changelog's
-> known limitations. See `plans/PLAN.md` for the roadmap (long reads, multiple
-> reference genomes, a pangenome reference, Rust acceleration).
+> known limitations. Long reads (ONT, ONT-HQ, PacBio HiFi and CLR) run through
+> `run-all`/`run-batch --read-type` and the Nextflow pipeline ("Long reads"
+> below; not yet released). They are tested on simulated rice data only;
+> validation on real long-read data lives in the separate relocate-benchmark
+> repository. See `plans/PLAN.md` for the roadmap (multiple reference genomes,
+> a pangenome reference, Rust acceleration).
 
 ## Installation
 
@@ -125,6 +129,85 @@ was, with a warning that it is out of date. If the cohort step fails, the batch
 logs the error, still lists any failed samples, and exits non-zero. Sample names
 may not be `cohort` or contain `=`.
 
+### Long reads
+
+`--read-type ont`, `ont-hq`, `hifi` or `clr` (default `short`) makes `run-all`
+run the long-read stages instead of the short-read steps: `lr-align` →
+`lr-signatures` → `lr-cluster` → `lr-annotate` → `lr-call` → `lr-place` →
+`lr-genotype` → [`lr-absence`] → `lr-export`. Each stage is also a subcommand
+(`relocaTE3 lr-align --help`, ...).
+
+```bash
+# one or more FASTQs after -1
+relocaTE3 run-all --read-type hifi \
+  -1 HEG4.hifi.part1.fq.gz HEG4.hifi.part2.fq.gz \
+  -T RiceTE.fa -g reference.fa -n HEG4 -o HEG4_hifi --threads 8 \
+  --repeatmasker reference.fa.RepeatMasker.gff3
+
+# or an existing sorted, indexed BAM/CRAM of the reads on the genome
+relocaTE3 run-all --read-type ont --bam HEG4.ont.bam \
+  -T RiceTE.fa -g reference.fa -n HEG4 -o HEG4_ont
+```
+
+- **Shared options:** `-1`, `-T`, `-g`, `-n`, `-o`, `--threads`, `-c/--target`,
+  `--te-name`, `--repeatmasker`.
+- **Long-read only:** `--bam` (instead of `-1`; give one of the two),
+  `--family-map TSV` (annotation name → TE-library family; needs
+  `--repeatmasker`), `--consensus-engine {auto,abpoa,spoa}` (`lr-place`;
+  `auto` uses abPOA when it runs on the CPU, which needs AVX2, else spoa) and
+  `--min-depth N` (`lr-genotype`, `lr-absence`; default 5).
+- **Short-read only**, refused with a long-read type: `-2`, `--te-aligner`,
+  `--te-opts`, `--min-match`, `--min-trimmed`, `--mismatch`,
+  `--genome-aligner`, `--genome-opts`, `--tsd`, `-s/--size`, `--distance`,
+  `--min-mapq`, `--[no-]require-both-junctions`, `--genotype`,
+  `--genotype-bam`, `-x/--excision`, `--bcftools`. The long-read-only options
+  are refused with `--read-type short`. An option given at its default value
+  cannot be told from one not given, so it passes.
+- **`--repeatmasker`** is the reference TE annotation. For long reads it may be
+  a RepeatMasker `.out`, GFF3 or BED. With it, `lr-absence` runs (reference TE
+  copies missing from the sample), `lr-place` flags clip-only calls inside or
+  at the ends of a same-family reference copy (`ref_te_boundary`), and
+  `lr-export` keeps one-sided calls at a copy boundary out of the `.all` tier,
+  as RelocaTE2 does.
+- Long-read samples are always genotyped; there is no `--genotype` step.
+
+Outputs under `-o`:
+
+```
+longread/   stage tables: <name>.lr.bam (or .lr.cram) + index, <name>.lr.meta.tsv,
+            <name>.{signatures,clusters,te_hits,calls,sites,genotypes}.tsv.gz,
+            <name>.te_insertions.fa, <name>.ref_absence.tsv.gz (with --repeatmasker),
+            timing.tsv
+results/    the short-read file names: ALL.<te-name>.all_nonref_insert.{txt,gff},
+            .raw/.all/.high_conf.{txt,gff}, .characTErized.{gff,txt},
+            ALL.<te-name>.ref_absence.txt (with --repeatmasker), timing.tsv
+```
+
+**Rerun.** Each stage is skipped when its last-written output exists and is
+not older than the previous stage's. The first stage that is not done, and
+every later one, runs again after its earlier outputs are removed (logged).
+Options are not compared: to redo a stage with new options, delete its output
+(for example `longread/<name>.sites.tsv.gz` for `lr-place`). An `-o` that
+holds short-read results and no long-read run is refused (the long-read
+`results/` files have the same names): use one `-o` per read type.
+
+**`run-batch`.** A `read_type` column in the sample sheet sets each row's read
+type (empty: the global `--read-type`). A long-read row gives one FASTQ in
+`r1_fq` and no `r2_fq`; `--fq-dir` is for paired short reads only. A global
+option is refused only if no row can use it. A long-read row is complete, and
+skipped, when every stage is done as in the rerun rule above (a sample with no
+calls included); `--force` reruns every stage of it. Long-read samples always join
+`<outdir>/cohort/`; short-read samples join only with `--genotype` or
+`--genotype-bam`.
+
+```csv
+sample_id,r1_fq,r2_fq,read_type
+HEG4,reads/HEG4_R1.fq.gz,reads/HEG4_R2.fq.gz,short
+HEG4_hifi,reads/HEG4.hifi.fq.gz,,hifi
+```
+
+For the Nextflow pipeline, see "Long-read samples" under "Nextflow pipeline".
+
 ### Nextflow pipeline
 
 The repository is also a Nextflow pipeline. It runs many samples in parallel
@@ -167,6 +250,41 @@ with the same defaults, except that `--genotype` is on. Outputs:
 `results/<sample>/` (the `run-all` layout), `results/cohort/` (see "Cohort
 outputs"), `results/multiqc/relocate3_report.html` and `results/pipeline_info/`.
 On UCR HPCC, add `-profile hpcc` and launch Nextflow from an sbatch head job.
+
+**Long-read samples** (not in v0.3.0rc1 or its image) share the sheet with
+short-read ones. Two optional columns, `read_type` and `bam`:
+
+```csv
+sample,fastq_1,fastq_2,genotype_bam,read_type,bam
+HEG4,/data/HEG4_R1.fq.gz,/data/HEG4_R2.fq.gz,,short,
+NB_hifi,/data/NB.hifi.part1.fq.gz,,,hifi,
+NB_hifi,/data/NB.hifi.part2.fq.gz,,,hifi,
+A123_ont,,,,ont,/data/A123.ont.bam
+```
+
+- `read_type`: empty or `short` (the default), or `ont`, `ont-hq`, `hifi`,
+  `clr`. All rows of a sample have the same one.
+- A long-read row gives exactly one of `fastq_1` and `bam`, and no `fastq_2`
+  or `genotype_bam`. Several FASTQ rows of one sample all go to `lr-align`
+  (each file once); a sample has FASTQ rows or one `bam` row, not both. `bam`
+  is an existing sorted BAM/CRAM on `--genome`, with its index beside it.
+- `bam` is for long-read rows only.
+
+Each long-read stage is one task, with the arguments `run-all --read-type`
+passes, into the same `longread/` and `results/` layout (without the
+`timing.tsv` files; `validation/longread_l6/` compares the two). Long-read
+samples are always genotyped and join the cohort.
+Short-read settings do not affect them. Long-read settings:
+`--long_read_ref_te_annotation` (RepeatMasker `.out`, GFF3 or BED;
+pipeline-only, default `--repeatmasker`, which short-read samples read as
+`.out` only), `--ref_te_family_map` (`run-all --family-map`),
+`--consensus_engine` (default `auto`) and `--long_read_min_depth`
+(`run-all --min-depth`). Test run from a clone, with a HiFi, an ONT-HQ and a
+short-read sample:
+
+```bash
+pixi run -e nf nextflow run . -profile test_longread,pixi
+```
 
 **The [pipeline user guide](docs/source/pipeline.rst)** covers the sample sheet
 rules, every parameter, the profiles, an HPCC launch script, outputs, the BLAT
@@ -233,6 +351,7 @@ relocaTE3 characterize \
 | `find-insertions` | 5 | Cluster junction/supporting reads → non-reference insertions |
 | `align-reads` | 7 | Align the original reads to the genome for genotyping (`genome_aln/<name>.reads.genome.bam`) |
 | `characterize` | 7 | Genotype insertions (homozygous/heterozygous/somatic; `-x` for excision) |
+| `lr-align` ... `lr-export`, `lr-absence` | long reads | The long-read stages that `run-all --read-type` chains (see "Long reads") |
 
 Run `relocaTE3 <command> --help` for the full flag list.
 

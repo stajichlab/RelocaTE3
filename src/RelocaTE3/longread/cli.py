@@ -94,7 +94,8 @@ Separate from the eight insertion stages:
 
 The table outputs keep their input's read type and reference id.
 
-``--read-type`` exists only here; ``run-all``/``run-batch`` are unchanged.
+``run-all``/``run-batch --read-type {ont,ont-hq,hifi,clr}`` run these
+stages in order for one sample (:mod:`RelocaTE3.longread.run`).
 Errors are raised as exceptions; :func:`RelocaTE3.cli.main` logs them and
 exits 1. No stage overwrites an existing output.
 """

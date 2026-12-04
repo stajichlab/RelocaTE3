@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://raw.githubusercontent.com/stajichlab/RelocaTE3/main/assets/schema_input.json",
     "title": "stajichlab/RelocaTE3 sample sheet",
-    "description": "One row per sample or lane: sample,fastq_1,fastq_2[,genotype_bam]. Rows sharing a sample name are lanes of one sample.",
+    "description": "One row per sample or lane: sample,fastq_1,fastq_2[,genotype_bam][,read_type,bam]. Rows sharing a sample name are lanes (short reads) or read files (long reads) of one sample. read_type is short (default) or a long-read type (ont, ont-hq, hifi, clr); a long-read row gives its reads in fastq_1 or an existing BAM/CRAM in bam.",
     "type": "array",
     "items": {
         "type": "object",
@@ -19,7 +19,7 @@
                 "format": "file-path",
                 "exists": true,
                 "pattern": "^\\S+\\.f(ast)?q(\\.gz)?$",
-                "errorMessage": "FastQ file for reads 1 must be provided, cannot contain spaces and must end in '.fq', '.fastq', '.fq.gz' or '.fastq.gz'"
+                "errorMessage": "FastQ file for reads 1 cannot contain spaces and must end in '.fq', '.fastq', '.fq.gz' or '.fastq.gz'"
             },
             "fastq_2": {
                 "type": "string",
@@ -34,8 +34,49 @@
                 "exists": true,
                 "pattern": "^\\S+\\.(bam|cram)$",
                 "errorMessage": "Genotype alignment cannot contain spaces and must end in '.bam' or '.cram'"
+            },
+            "read_type": {
+                "type": "string",
+                "enum": ["short", "ont", "ont-hq", "hifi", "clr"],
+                "default": "short",
+                "errorMessage": "read_type must be empty or one of short, ont, ont-hq, hifi, clr",
+                "meta": ["read_type"]
+            },
+            "bam": {
+                "type": "string",
+                "format": "file-path",
+                "exists": true,
+                "pattern": "^\\S+\\.(bam|cram)$",
+                "errorMessage": "Long-read alignment (bam) cannot contain spaces and must end in '.bam' or '.cram'"
             }
         },
-        "required": ["sample", "fastq_1"]
+        "required": ["sample"],
+        "allOf": [
+            {
+                "if": { "properties": { "read_type": { "const": "short" } } },
+                "then": { "required": ["fastq_1"] },
+                "errorMessage": "A short-read row (read_type empty or short) needs fastq_1"
+            },
+            {
+                "if": { "properties": { "read_type": { "const": "short" } } },
+                "then": { "not": { "required": ["bam"] } },
+                "errorMessage": "bam is for long-read rows only (read_type ont, ont-hq, hifi, clr); a short-read row gives fastq_1 [fastq_2] and optionally genotype_bam"
+            },
+            {
+                "if": { "required": ["read_type"], "properties": { "read_type": { "enum": ["ont", "ont-hq", "hifi", "clr"] } } },
+                "then": { "not": { "required": ["fastq_2"] } },
+                "errorMessage": "fastq_2 is for short-read rows only; a long-read row gives its reads in fastq_1 (several rows of one sample are joined)"
+            },
+            {
+                "if": { "required": ["read_type"], "properties": { "read_type": { "enum": ["ont", "ont-hq", "hifi", "clr"] } } },
+                "then": { "not": { "required": ["genotype_bam"] } },
+                "errorMessage": "genotype_bam is for short-read rows only; a long-read row gives an existing alignment in bam"
+            },
+            {
+                "if": { "required": ["read_type"], "properties": { "read_type": { "enum": ["ont", "ont-hq", "hifi", "clr"] } } },
+                "then": { "oneOf": [ { "required": ["fastq_1"] }, { "required": ["bam"] } ] },
+                "errorMessage": "A long-read row gives exactly one of fastq_1 and bam"
+            }
+        ]
     }
 }

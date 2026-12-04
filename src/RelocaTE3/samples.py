@@ -8,7 +8,12 @@ the ordinary single-sample pipeline one sample at a time.
 Sheet columns follow the schema documented for the planned Nextflow work in
 ``plans/FEATURES.md`` -- ``sample_id, r1_fq, r2_fq`` plus optional per-row
 ``te_library`` / ``reference_genome`` / ``repeatmasker`` overrides -- so a sheet
-written for one entry point works for the other.
+written for one entry point works for the other, except that long-read rows
+with a ``bam`` column or several FASTQs are pipeline-only (run-batch takes one
+long-read FASTQ in ``r1_fq``). An optional ``read_type``
+column (one of :data:`READ_TYPES`; empty means run-batch's ``--read-type``)
+sends a row through the long-read path (no ``r2_fq`` then); sheets without
+it are unchanged.
 """
 
 from __future__ import annotations
@@ -40,7 +45,12 @@ _COLUMNS = {
     "genome": "genome",
     "repeatmasker": "repeatmasker",
     "repeatmasker_out": "repeatmasker",
+    "read_type": "read_type",
 }
+
+#: ``--read-type`` values of run-all/run-batch: short reads (the default),
+#: then the long-read types of :class:`RelocaTE3.longread.model.ReadType`.
+READ_TYPES = ("short", "ont", "ont-hq", "hifi", "clr")
 
 
 @dataclass(frozen=True)
@@ -53,6 +63,7 @@ class Sample:
     te_library: str | None = None
     genome: str | None = None
     repeatmasker: str | None = None
+    read_type: str | None = None  # None: run-batch's --read-type
 
     @property
     def is_paired(self) -> bool:
@@ -163,6 +174,17 @@ def read_sample_sheet(path: str | Path) -> list[Sample]:
         seen.add(name)
         if not row.get("r1"):
             raise ValueError(f"sample '{name}': r1_fq is empty")
+        read_type = row.get("read_type") or None
+        if read_type is not None and read_type not in READ_TYPES:
+            raise ValueError(
+                f"sample '{name}': read_type '{read_type}' is not one of "
+                f"{', '.join(READ_TYPES)}"
+            )
+        if read_type not in (None, "short") and row.get("r2"):
+            raise ValueError(
+                f"sample sheet {path}: sample '{name}': r2_fq given, but read "
+                f"type {read_type} takes its long reads in r1_fq only"
+            )
         samples.append(
             Sample(
                 name=name,
@@ -183,6 +205,7 @@ def read_sample_sheet(path: str | Path) -> list[Sample]:
                     if row.get("repeatmasker")
                     else None
                 ),
+                read_type=read_type,
             )
         )
     if not samples:
@@ -224,9 +247,7 @@ def discover_fastq_dir(directory: str | Path) -> list[Sample]:
     samples: list[Sample] = []
     for base, mates in stems.items():
         if "1" not in mates:
-            raise ValueError(
-                f"sample '{base}' in {directory} has an R2 file but no R1"
-            )
+            raise ValueError(f"sample '{base}' in {directory} has an R2 file but no R1")
         if "2" not in mates:
             raise ValueError(
                 f"sample '{base}' in {directory} has an R1 file but no R2. "

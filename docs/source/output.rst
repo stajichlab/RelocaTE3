@@ -28,6 +28,36 @@ Directory layout
 The ``annotate-ref`` subcommand separately writes ``existingTE.bed`` (reference TE
 copies) when run.
 
+Long-read layout
+----------------
+
+``relocaTE3 run-all --read-type {ont,ont-hq,hifi,clr}`` (and the pipeline's
+long-read samples) write:
+
+.. code-block:: text
+
+   <outdir>/
+     longread/
+       <sample>.lr.bam (or .lr.cram) + index   reads on the genome (lr-align; a linked --bam)
+       <sample>.lr.meta.tsv                    lr-align sidecar
+       <sample>.signatures.tsv.gz              lr-signatures
+       <sample>.clusters.tsv.gz                lr-cluster
+       <sample>.te_hits.tsv.gz                 lr-annotate
+       <sample>.calls.tsv.gz                   lr-call
+       <sample>.te_insertions.fa               lr-place
+       <sample>.sites.tsv.gz                   lr-place
+       <sample>.genotypes.tsv.gz               lr-genotype
+       <sample>.ref_absence.tsv.gz             lr-absence (with an annotation)
+       timing.tsv                              per-stage time (run-all only)
+     results/
+       <target>.<te_name>.all_nonref_insert.{txt,gff}            lr-export, short-read names
+       <target>.<te_name>.all_nonref_insert.{raw,all,high_conf}.{txt,gff}
+       <target>.<te_name>.all_nonref_insert.characTErized.{gff,txt}
+       <target>.<te_name>.ref_absence.txt                         with an annotation
+       timing.tsv                                                 lr-export's time (run-all only)
+
+There is no ``all_nonref_supporting`` file for long reads.
+
 GFF3 attribute fields
 ---------------------
 

@@ -1,0 +1,101 @@
+// A real run of the test_longread profile (conf/test_longread.config): two
+// long-read samples (HiFi and ONT-HQ reads of tests/data/longread_tiny, which
+// align to the Chr3 2 Mb fixture at offset 645000) and the short-read Chr3
+// sample, one genome, one TE library, one cohort.
+//
+// The profile's own sheet (tests/data/samplesheet_longread.csv) names its
+// reads ${params.test_data}/..., replaced before validation, so it runs from
+// nf-test's launch directory unchanged.
+//
+// Truth (tests/data/longread_tiny/truth_*.tsv): homozygous insertions of
+// mPing, Gaijin, Retro1 and Dasheng, a heterozygous nDaiz (thin depth: its
+// status is not asserted, only its presence), and the deleted reference copy
+// TE110814 (CACTA-H, homozygous), annotated only in the long-read annotation
+// (long_read_ref_te_annotation, the full RepeatMasker GFF3). The fixture is
+// Chr3:645001-745000, so a truth position p (the last TSD base, 1-based in
+// the slice) is called at Chr3:<p+645000-tsd_length+1>..<p+645000>; the
+// expected rows are computed from truth_insertions.tsv, not repeated here.
+
+nextflow_pipeline {
+
+    name "RelocaTE3 pipeline, test_longread profile"
+    script "../main.nf"
+    profile "test_longread,pixi"
+
+    test("real run: long- and short-read samples, per-sample tables, absence, 3-sample cohort") {
+        tag "longread"
+        tag "longread_real"
+
+        when {
+            params {
+                outdir = "${outputDir}/results"
+            }
+        }
+
+        then {
+            assert workflow.success
+            def out = new File("${outputDir}/results")
+            def samples = ['chr3', 'hifi_tiny', 'onthq_tiny']
+            def stem = 'results/ALL.repeat'
+            samples.each { s ->
+                assert new File(out, "${s}/${stem}.all_nonref_insert.characTErized.txt").exists() : s
+            }
+            // A table as rows of {column: value}.
+            def rows = { File f ->
+                def lines = f.readLines().findAll { l -> l && !l.startsWith('#') }
+                def header = lines[0].split('\t')
+                lines.drop(1).collect { l -> [header.toList(), l.split('\t', -1).toList()].transpose().collectEntries() }
+            }
+            // Truth insertions as rows of {column: value}; the fixture's offset
+            // on Chr3 (README.md of longread_tiny: Chr3:645001-745000).
+            def offset = 645000
+            def truth = rows(new File("${baseDir}/tests/data/longread_tiny/truth_insertions.tsv"))
+            assert truth*.te_family == ['mPing', 'Gaijin', 'nDaiz', 'Retro1', 'Dasheng']
+            def expectedPos = { Map t ->
+                def end = (t.position as long) + offset
+                "Chr3:${end - (t.tsd_length as long) + 1}..${end}".toString()
+            }
+            ['hifi_tiny', 'onthq_tiny'].each { s ->
+                // The deleted copy, homozygous (copy_id, ..., genotype in column 7)
+                def absence = new File(out, "${s}/${stem}.ref_absence.txt").readLines()
+                def te110814 = absence.findAll { l -> l.startsWith('TE110814\t') }
+                assert te110814.size() == 1 : "${s}: ${absence}"
+                assert te110814[0].split('\t')[6] == 'homozygous' : "${s}: ${te110814[0]}"
+
+                def calls = rows(new File(out, "${s}/${stem}.all_nonref_insert.characTErized.txt"))
+                // Exactly the five truth insertions, no extra call.
+                assert calls.size() == truth.size() : "${s}: ${calls}"
+                assert calls.every { r -> r.strain == s }
+                truth.each { t ->
+                    def at = calls.findAll { r -> r.TE == t.te_family && r['chromosome.pos'] == expectedPos(t) }
+                    assert at.size() == 1 : "${s}: no ${t.te_family} at ${expectedPos(t)} in ${calls}"
+                    assert at[0].TSD == t.tsd : "${s}: ${t.te_family} TSD ${at[0].TSD}, expected ${t.tsd}"
+                    assert at[0].strand == t.strand : "${s}: ${t.te_family} strand ${at[0].strand}"
+                    if (t.biological_class == 'homozygous') {
+                        assert at[0].status == 'homozygous' : "${s}: ${t.te_family} ${at[0].status}"
+                    }
+                }
+            }
+            def chr3 = rows(new File(out, "chr3/${stem}.all_nonref_insert.characTErized.txt"))
+            assert chr3.size() > 100
+
+            def matrix = new File(out, 'cohort/cohort.genotype_matrix.tsv').readLines()
+            assert matrix[0] == 'chromosome\tstart\tend\tstrand\tTE\tchr3\thifi_tiny\tonthq_tiny'
+            // One row per distinct site (chromosome, start, end, strand, TE) of
+            // the three samples' tables, each with the 3 sample columns.
+            def sites = samples.collectMany { s ->
+                rows(new File(out, "${s}/${stem}.all_nonref_insert.characTErized.txt")).collect { r ->
+                    def m = r['chromosome.pos'] =~ /^(.+):(\d+)\.\.(\d+)$/
+                    assert m.matches() : r['chromosome.pos']
+                    [m.group(1), m.group(2), m.group(3), r.strand, r.TE].join('\t')
+                }
+            } as Set
+            assert matrix.size() - 1 == sites.size()
+            assert matrix.drop(1).collect { l -> l.split('\t', -1).take(5).join('\t') } as Set == sites
+            assert matrix.drop(1).every { l -> l.split('\t', -1).size() == 8 }
+            def cohort = new File(out, 'cohort/cohort.characTErized.txt').readLines()
+            assert cohort.drop(1).collect { l -> l.tokenize('\t')[0] }.unique() == samples
+            assert new File(out, 'multiqc/relocate3_report.html').size() > 0
+        }
+    }
+}

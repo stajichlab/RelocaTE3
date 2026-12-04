@@ -148,6 +148,57 @@ missing indexes stop the run with a message naming the sample.
 A sample with a ``genotype_bam`` is always genotyped, even with
 ``--genotype false``. This is what ``run-all --genotype-bam`` does.
 
+Long-read samples
+~~~~~~~~~~~~~~~~~
+
+Long reads (ONT, ONT-HQ, PacBio HiFi or CLR) share the sheet with short
+reads, through two optional columns. Not in release v0.3.0rc1 or its image.
+
+.. code-block:: text
+
+   sample,fastq_1,fastq_2,genotype_bam,read_type,bam
+   HEG4,/data/HEG4_R1.fq.gz,/data/HEG4_R2.fq.gz,,short,
+   NB_hifi,/data/NB.hifi.part1.fq.gz,,,hifi,
+   NB_hifi,/data/NB.hifi.part2.fq.gz,,,hifi,
+   A123_ont,,,,ont,/data/A123.ont.bam
+
+- ``read_type`` (optional): empty or ``short`` (the default), or ``ont``,
+  ``ont-hq``, ``hifi``, ``clr``. Sheets without the column are unchanged.
+- ``bam`` (optional, long-read rows only): an existing coordinate-sorted BAM
+  or CRAM of the sample's long reads on ``--genome``, used instead of
+  aligning. Its index must sit beside it, as for ``genotype_bam``.
+
+Rules:
+
+- All rows of a sample have the same ``read_type``.
+- A short-read row needs ``fastq_1`` and may not give ``bam``.
+- A long-read row gives exactly one of ``fastq_1`` and ``bam``, and no
+  ``fastq_2`` or ``genotype_bam``.
+- Several FASTQ rows of one long-read sample are passed together to
+  ``lr-align`` (not concatenated); each file may be listed once. A sample
+  has FASTQ rows or one ``bam`` row, not both.
+
+Each long-read sample runs the stages of ``relocaTE3 run-all --read-type``,
+one task each: ``RELOCATE3_LR_ALIGN``, ``_SIGNATURES``, ``_CLUSTER``,
+``_ANNOTATE``, ``_CALL``, ``_PLACE``, ``_GENOTYPE``, ``_EXPORT``, plus
+``RELOCATE3_LR_ABSENCE`` when there is a reference TE annotation (see
+`Long-read options`_). Tasks get the arguments ``run-all`` passes. Long-read
+samples are always genotyped and join the cohort with the short-read ones.
+Short-read settings (aligners, ``--size``, ``--genotype``, ...) do not
+affect them; ``--genome``, ``--te_library``, ``--target`` and ``--te_name``
+are shared.
+
+Test run from a clone (a HiFi and an ONT-HQ sample from
+``tests/data/longread_tiny`` beside the Chr3 short-read sample, one
+cohort):
+
+.. code-block:: bash
+
+   pixi run -e nf nextflow run . -profile test_longread,pixi
+
+``validation/longread_l6/`` compares the pipeline's long-read files with
+``run-all --read-type``'s on the small simulated panel.
+
 
 Parameters
 ----------
@@ -186,7 +237,7 @@ The sample sheet lists one row per sample (or per lane: rows sharing a sample na
    * - ``--input``
      - string
      - (none)
-     - Sample sheet (CSV): sample,fastq_1,fastq_2[,genotype_bam]. (required)
+     - Sample sheet (CSV): sample,fastq_1,fastq_2[,genotype_bam][,read_type,bam]. (required)
    * - ``--genome``
      - string
      - (none)
@@ -332,6 +383,38 @@ On by default in the pipeline (opt-in with --genotype for run-all), so the cohor
      - ``bcftools``
      - bcftools executable, used only with --excision (run-all --bcftools).
 
+Long-read options
+~~~~~~~~~~~~~~~~~
+
+Used only for long-read samples (sample sheet read_type ont, ont-hq, hifi or clr). Same names and defaults as relocaTE3 run-all --read-type.
+
+Long-read samples use the shared genome and te_library, and as reference TE annotation long_read_ref_te_annotation, else repeatmasker (it enables lr-absence and the reference-TE boundary flag, and is passed to lr-export).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 10 16 52
+
+   * - Parameter
+     - Type
+     - Default
+     - Description
+   * - ``--long_read_ref_te_annotation``
+     - string
+     - (none)
+     - Reference TE annotation of long-read samples (RepeatMasker .out, GFF3 or BED), in place of --repeatmasker, which short-read samples read as RepeatMasker .out only. Pipeline-only (run-all takes it as --repeatmasker). Default: --repeatmasker.
+   * - ``--ref_te_family_map``
+     - string
+     - (none)
+     - Annotation-name -> TE-library-family map (TSV) for the long-read annotation (--long_read_ref_te_annotation, else --repeatmasker; run-all --family-map). Optional.
+   * - ``--consensus_engine``
+     - string
+     - ``auto``
+     - Consensus engine of lr-place (run-all --consensus-engine). One of: ``auto``, ``abpoa``, ``spoa``.
+   * - ``--long_read_min_depth``
+     - integer
+     - (none)
+     - Minimum reads at a site to genotype it, in lr-genotype and lr-absence (run-all --min-depth). Default: the stages' own (5).
+
 Report options
 ~~~~~~~~~~~~~~
 
@@ -461,6 +544,11 @@ Choose exactly one software profile, and add ``hpcc`` or ``test`` as needed.
      - The Chr3 test data from ``tests/data`` and
        ``--outdir results/nextflow_test``. Caps tasks at 4 CPUs and 8 GB.
        Works from any launch directory.
+   * - ``test_longread``
+     - ``test`` plus long reads: ``tests/data/samplesheet_longread.csv``
+       (HiFi and ONT-HQ samples from ``tests/data/longread_tiny`` and the
+       Chr3 short-read sample), ``--long_read_ref_te_annotation`` set to the
+       Chr3 RepeatMasker GFF3, ``--outdir results/nextflow_test_longread``.
 
 **Profile order matters.** Profiles apply in command-line order, and for a
 setting two profiles both set, the last one wins. ``test`` and ``hpcc`` both
@@ -572,6 +660,18 @@ Outputs
    :doc:`output` and the README's "Outputs" section). Nothing is added.
    Chunk files of the BLAT scatter, merged lanes and the genome index are not
    published.
+
+   Long-read samples get the same ``results/`` files plus the long-read stage
+   tables in ``longread/``, as ``run-all --read-type`` writes them, except the
+   ``timing.tsv`` files (each task would write its own and overwrite the
+   others): per-stage time is in Nextflow's ``execution_trace.txt`` and
+   ``execution_report.html`` under ``pipeline_info/``. Long-read samples appear
+   in the MultiQC report only through the cohort summary (calls per sample
+   and genotype class); the per-sample count table covers short-read samples
+   only. For a sheet row with a ``bam``, the published lr-align output is a
+   link to the user's file; when inputs are staged by copy (``stageInMode
+   copy``, cloud executors) it points into ``work/`` and breaks after
+   ``nextflow clean``.
 
 ``cohort/``
    The ``relocaTE3 cohort`` outputs over every characterized sample:
@@ -717,6 +817,13 @@ Rename the sample: letters, digits, ``.``, ``_`` and ``-`` only, not
 **"Sample '<name>': its sample-sheet rows mix paired-end and single-end reads",
 or "... give different genotype_bam values".**
 All rows (lanes) of one sample must agree. Fix the sheet.
+
+**"Sample '<name>': its sample-sheet rows mix read_type values", "... mix
+fastq_1 and bam", "... bam rows; a long-read sample takes one bam" or "...
+list <file> more than once".**
+See the rules under `Long-read samples`_. A long-read sample's ``bam``
+needs its index beside it, as ``genotype_bam`` does ("Sample '<name>': bam
+<file> has no index").
 
 **"-profile pixi: no relocaTE3 at ...".**
 Run ``pixi install -e pipeline`` in the clone, or point ``--pixi_env`` at an

@@ -94,7 +94,9 @@ def _expected(step: str) -> list[tuple[str, tuple[str, ...]]]:
     by_dest = {a.dest: a for a in sub._actions}
     out = []
     for dest, value in _run_all_steps()[step].items():
-        assert dest in by_dest, f"run-all passes {dest}= to {step}, which has no such option"
+        assert (
+            dest in by_dest
+        ), f"run-all passes {dest}= to {step}, which has no such option"
         action = by_dest[dest]
         if _passed_as_false(action, value):
             continue
@@ -223,3 +225,171 @@ def test_scatter_module_keeps_temporary_files_in_the_task_directory(sub):
     assert lines.index('export TMPDIR="\\${PWD}"') < next(
         i for i, ln in enumerate(lines) if ln.startswith("relocaTE3 ")
     )
+
+
+# ------------------------------------------------------------ long reads
+#
+# A long-read sample (sheet read_type ont, ont-hq, hifi, clr) runs the stages
+# of `relocaTE3 run-all --read-type`, one module each. The expected options
+# come from run-all's own plan (RelocaTE3.longread.run.plan_stages), built
+# with every optional input given (annotation, family map, min depth) and
+# for both lr-align sources (FASTQs and a given BAM), so a stage option
+# added to run-all fails here until its module passes it too.
+
+LR_STAGE_MODULE = {
+    "lr-align": "relocate3_lr_align",
+    "lr-signatures": "relocate3_lr_signatures",
+    "lr-cluster": "relocate3_lr_cluster",
+    "lr-annotate": "relocate3_lr_annotate",
+    "lr-call": "relocate3_lr_call",
+    "lr-place": "relocate3_lr_place",
+    "lr-genotype": "relocate3_lr_genotype",
+    "lr-absence": "relocate3_lr_absence",
+    "lr-export": "relocate3_lr_export",
+}
+
+#: conf/base.config label of each long-read module.
+LR_LABEL = {
+    "lr-align": "process_high",
+    "lr-place": "process_high",
+    "lr-annotate": "process_medium",
+    "lr-absence": "process_medium",
+    "lr-signatures": "process_single",
+    "lr-cluster": "process_single",
+    "lr-call": "process_single",
+    "lr-genotype": "process_single",
+    "lr-export": "process_single",
+}
+
+
+def _lr_plans():
+    from RelocaTE3.longread import run as lr_run
+
+    def plan(**source):
+        values = dict(
+            outdir="out", name="s", genome_fasta="g.fa", threads=4,
+            repeatmasker="rm.out", family_map="map.tsv", min_depth=5,
+            read_type="hifi", te_library="te.fa", consensus_engine="auto",
+            target="ALL", te_name="repeat", left=None, reads=None, bam=None,
+        )  # fmt: skip
+        values.update(source)
+        return lr_run.plan_stages(argparse.Namespace(**values))
+
+    return [plan(reads=["r.fq"]), plan(bam="given.bam")]
+
+
+def _lr_expected(step: str) -> set[tuple[str, ...]]:
+    """Option-string groups (one per option) run-all passes to ``step``."""
+    out = set()
+    for stages in _lr_plans():
+        for stage in stages:
+            if stage.label != step:
+                continue
+            parser = argparse.ArgumentParser()
+            stage.menu(parser)
+            for token in stage.argv:
+                if token.startswith("-") and token in parser._option_string_actions:
+                    out.add(tuple(parser._option_string_actions[token].option_strings))
+    assert out, f"run-all plans no {step}"
+    return out
+
+
+def test_every_long_read_stage_has_a_module():
+    labels = {s.label for stages in _lr_plans() for s in stages}
+    assert labels == set(LR_STAGE_MODULE)
+
+
+@pytest.mark.parametrize("step", sorted(LR_STAGE_MODULE))
+def test_long_read_module_runs_its_subcommand(step):
+    script = _script_block(LR_STAGE_MODULE[step])
+    assert re.search(rf"\brelocaTE3\s+{re.escape(step)}(?![\w-])", script), step
+
+
+@pytest.mark.parametrize("step", sorted(LR_STAGE_MODULE))
+def test_long_read_module_passes_every_run_all_argument(step):
+    script = _script_block(LR_STAGE_MODULE[step])
+    missing = [
+        "/".join(opts)
+        for opts in sorted(_lr_expected(step))
+        if not any(_has_option(script, o) for o in opts)
+    ]
+    assert not missing, f"{LR_STAGE_MODULE[step]} does not pass: {', '.join(missing)}"
+
+
+@pytest.mark.parametrize(
+    ("step", "value"),
+    [
+        ("lr-align", "meta.read_type"),
+        ("lr-signatures", "meta.read_type"),
+        ("lr-align", "task.cpus"),
+        ("lr-annotate", "task.cpus"),
+        ("lr-place", "task.cpus"),
+        ("lr-place", "params.consensus_engine"),
+        ("lr-genotype", "params.long_read_min_depth"),
+        ("lr-absence", "params.long_read_min_depth"),
+        ("lr-export", "params.target"),
+        ("lr-export", "params.te_name"),
+    ],
+)
+def test_long_read_module_takes_its_setting(step, value):
+    assert value in _script_block(LR_STAGE_MODULE[step])
+
+
+@pytest.mark.parametrize("step", sorted(LR_STAGE_MODULE))
+def test_long_read_module_label(step):
+    text = (MODULES / LR_STAGE_MODULE[step] / "main.nf").read_text()
+    assert re.findall(r"^\s*label\s+'(\w+)'", text, re.M) == [LR_LABEL[step]]
+    assert re.search(rf"withLabel:\s*{LR_LABEL[step]}\b",
+                     (ROOT / "conf" / "base.config").read_text())  # fmt: skip
+
+
+@pytest.mark.parametrize("step", sorted(LR_STAGE_MODULE))
+def test_long_read_module_writes_versions(step):
+    script = _script_block(LR_STAGE_MODULE[step])
+    assert "versions.yml" in script and "relocaTE3 --version" in script
+
+
+#: Tools (besides relocate3) each long-read module's versions.yml records:
+#: the external programs and libraries its stage calls.
+LR_VERSIONS = {
+    "lr-align": ("minimap2", "samtools"),
+    "lr-annotate": ("minimap2",),
+    "lr-place": ("minimap2", "pysam", "pyabpoa", "pyspoa"),
+    "lr-genotype": ("pysam",),
+    "lr-absence": ("pysam",),
+}
+
+
+@pytest.mark.parametrize("step", sorted(LR_VERSIONS))
+def test_long_read_module_records_its_tool_versions(step):
+    script = _script_block(LR_STAGE_MODULE[step])
+    versions = script[script.index("END_VERSIONS") :]
+    for tool in LR_VERSIONS[step]:
+        assert re.search(rf"(?m)^\s*{tool}: ", versions), (step, tool)
+
+
+@pytest.mark.parametrize("step", sorted(set(LR_STAGE_MODULE) - {"lr-export"}))
+def test_long_read_module_keeps_temporary_files_in_the_task_directory(step):
+    # lr-export is the exception: its only temporary file is the reference TE
+    # BED, checked against the RepeatMasker name hint at the relative path
+    # results/.<target>.<te_name>.lr-export.partial/ref_te_copies.bed (the
+    # work directory is not part of it). Only when target or te_name contain
+    # the hint does it fall back to a tempfile directory, and it raises a
+    # ValueError if that path matches too; a TMPDIR in the work directory
+    # would fail whenever the work path contains "rm" or ".out", so TMPDIR
+    # is left to the executor.
+    script = _script_block(LR_STAGE_MODULE[step])
+    lines = [ln.strip() for ln in script.splitlines()]
+    assert 'export TMPDIR="\\${PWD}"' in lines, LR_STAGE_MODULE[step]
+    assert lines.index('export TMPDIR="\\${PWD}"') < next(
+        i for i, ln in enumerate(lines) if ln.startswith("relocaTE3 ")
+    )
+
+
+def test_long_read_modules_are_published_per_sample():
+    """conf/modules.config: every long-read module in the per-sample rule."""
+    text = (ROOT / "conf" / "modules.config").read_text()
+    selectors = re.findall(r"withName:\s*'([^']+)'", text)
+    for step, module in LR_STAGE_MODULE.items():
+        name = module.upper()
+        assert any(name in sel.split("|") for sel in selectors), (step, name)

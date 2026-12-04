@@ -488,6 +488,273 @@ nextflow_pipeline {
         }
     }
 
+    // Sample sheet read_type and bam columns (assets/schema_input.json rules,
+    // groupLanes rules). Every sheet has the six columns
+    // sample,fastq_1,fastq_2,genotype_bam,read_type,bam; R1/R2 are the Chr3
+    // short reads (only the file names matter: no task runs), BAM/BAM2 empty
+    // files with an index beside them, NOIDX one without.
+    [
+        'a long-read row with fastq_2': [
+            "h,R1,R2,,hifi,\n", ['fastq_2']],
+        'a long-read row with genotype_bam': [
+            "h,R1,,BAM,ont,\n", ['genotype_bam']],
+        'a long-read row with both fastq_1 and bam': [
+            "h,R1,,,ont-hq,BAM\n", ['exactly one of fastq_1 and bam']],
+        'a long-read row with neither fastq_1 nor bam': [
+            "h,,,,clr,\n", ['exactly one of fastq_1 and bam']],
+        'bam on a short-read row (empty read_type)': [
+            "s,R1,R2,,,BAM\n", ['bam is for long-read rows']],
+        'bam on a short-read row (read_type short)': [
+            "s,R1,R2,,short,BAM\n", ['bam is for long-read rows']],
+        'a short-read row without fastq_1': [
+            "s,,,,short,\n", ['fastq_1']],
+        'an unknown read_type': [
+            "s,R1,,,pacbio,\n", ['read_type', 'hifi']],
+        'two long read types in one sample': [
+            "m,R1,,,hifi,\nm,R1,,,ont,\n", ["Sample 'm'", 'read_type', 'hifi', 'ont']],
+        'short and long rows in one sample': [
+            "m,R1,R2,,,\nm,R1,,,hifi,\n", ["Sample 'm'", 'read_type', 'short', 'hifi']],
+        'a long-read sample mixing FASTQ and bam rows': [
+            "m,R1,,,hifi,\nm,,,,hifi,BAM\n", ["Sample 'm'", 'bam']],
+        'a long-read sample with two bam rows': [
+            "m,,,,hifi,BAM\nm,,,,hifi,BAM2\n", ["Sample 'm'", 'bam']],
+        'a long-read sample listing one FASTQ twice': [
+            "m,R1,,,hifi,\nm,R2,,,hifi,\nm,R1,,,hifi,\n", ["Sample 'm'", 'more than once', 'MSU7.Chr3_2M.ALL_reads_6X_100_500_1.fq.gz']],
+        'a long-read bam without its index': [
+            "m,,,,hifi,NOIDX\n", ["Sample 'm'", 'noindex.bam.bai']],
+    ].each { label, spec ->
+        test("sample sheet: rejects ${label} before any task runs") {
+            tag "validation"
+            tag "read_type"
+            options "-stub"
+
+            when {
+                def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+                def dir = new File("${outputDir}/inputs"); dir.mkdirs()
+                ['given.bam', 'given.bam.bai', 'other.bam', 'other.bam.bai', 'noindex.bam'].each { n -> new File(dir, n).text = '' }
+                def body = spec[0]
+                    .replace('NOIDX', "${dir}/noindex.bam")
+                    .replace('BAM2', "${dir}/other.bam")
+                    .replace('BAM', "${dir}/given.bam")
+                    .replace('R1', "${reads}_1.fq.gz")
+                    .replace('R2', "${reads}_2.fq.gz")
+                def sheet = new File(dir, 'samplesheet.csv')
+                sheet.text = "sample,fastq_1,fastq_2,genotype_bam,read_type,bam\n" + body
+                params {
+                    input  = sheet.absolutePath
+                    outdir = "${outputDir}/results"
+                }
+            }
+
+            then {
+                def log = (workflow.stdout + workflow.stderr).join("\n")
+                assert workflow.failed
+                spec[1].each { s -> assert log.contains(s) : s }
+                assert workflow.trace.tasks().size() == 0
+            }
+        }
+    }
+
+    test("sample sheet: read_type and bam columns with short-read rows run as before") {
+        tag "validation"
+        tag "read_type"
+        options "-stub"
+
+        when {
+            def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+            def sheet = new File("${outputDir}/samplesheet_short.csv")
+            sheet.parentFile.mkdirs()
+            sheet.text = "sample,fastq_1,fastq_2,genotype_bam,read_type,bam\n" +
+                "a,${reads}_1.fq.gz,${reads}_2.fq.gz,,,\n" +
+                "b,${reads}_1.fq.gz,${reads}_2.fq.gz,,short,\n"
+            params {
+                input  = sheet.absolutePath
+                outdir = "${outputDir}/results"
+            }
+        }
+
+        then {
+            def n = { String p -> workflow.trace.tasks().count { t -> t.name.tokenize(' ')[0].tokenize(':')[-1] == p } }
+            assert workflow.success
+            assert n('CAT_FASTQ') == 0
+            ['RELOCATE3_TE_SPLIT', 'RELOCATE3_ALIGN_GENOME', 'RELOCATE3_FIND_INSERTIONS',
+             'RELOCATE3_CHARACTERIZE', 'RELOCATE3_SAMPLE_STATS'].each { p -> assert n(p) == 2 : p }
+            assert new File("${outputDir}/results").list().toList().sort() == ['a', 'b', 'cohort', 'multiqc', 'pipeline_info']
+        }
+    }
+
+    // Long-read samples (meta.read_type from the sheet through groupLanes)
+    // run LONG_READ_SAMPLE, one task per stage per sample, next to a
+    // short-read sample on the unchanged short-read path; all three join the
+    // cohort. Several FASTQs of one long-read sample go to one LR_ALIGN task
+    // (no CAT_FASTQ); a given bam is staged with its index.
+    test("sample sheet: long-read samples run the long-read stages and join the cohort") {
+        tag "validation"
+        tag "read_type"
+        options "-stub"
+
+        when {
+            def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+            def dir = new File("${outputDir}/inputs"); dir.mkdirs()
+            ['given.bam', 'given.bam.bai'].each { n -> new File(dir, n).text = '' }
+            def sheet = new File(dir, 'samplesheet_longread.csv')
+            sheet.text = "sample,fastq_1,fastq_2,genotype_bam,read_type,bam\n" +
+                "h,${reads}_1.fq.gz,,,hifi,\n" +
+                "h,${reads}_2.fq.gz,,,hifi,\n" +
+                "o,,,,ont-hq,${dir}/given.bam\n" +
+                "s,${reads}_1.fq.gz,${reads}_2.fq.gz,,short,\n"
+            params {
+                input  = sheet.absolutePath
+                outdir = "${outputDir}/results"
+            }
+        }
+
+        then {
+            def n = { String p -> workflow.trace.tasks().count { t -> t.name.tokenize(' ')[0].tokenize(':')[-1] == p } }
+            assert workflow.success
+            assert n('CAT_FASTQ') == 0
+            assert n('RELOCATE3_INDEX_GENOME') == 1
+            ['RELOCATE3_LR_ALIGN', 'RELOCATE3_LR_SIGNATURES', 'RELOCATE3_LR_CLUSTER', 'RELOCATE3_LR_ANNOTATE',
+             'RELOCATE3_LR_CALL', 'RELOCATE3_LR_PLACE', 'RELOCATE3_LR_GENOTYPE', 'RELOCATE3_LR_ABSENCE',
+             'RELOCATE3_LR_EXPORT'].each { p -> assert n(p) == 2 : p }
+            ['RELOCATE3_TE_SPLIT', 'RELOCATE3_ALIGN_GENOME', 'RELOCATE3_FIND_INSERTIONS',
+             'RELOCATE3_CHARACTERIZE', 'RELOCATE3_SAMPLE_STATS'].each { p -> assert n(p) == 1 : p }
+            assert n('RELOCATE3_COHORT') == 1
+            assert new File("${outputDir}/results").list().toList().sort() == ['cohort', 'h', 'multiqc', 'o', 'pipeline_info', 's']
+
+            // simple process name + tag -> .command.sh text (stub mode: the
+            // stubs name their inputs in a comment)
+            def scripts = [:]
+            new File("${launchDir}/meta/trace.csv").readLines().drop(1).each { line ->
+                def f = line.split('\t')
+                def (dir, prefix) = f[1].tokenize('/')
+                def work = new File("${launchDir}/work/${dir}").listFiles().find { d -> d.name.startsWith(prefix) }
+                scripts[f[3].tokenize(':')[-1]] = new File(work, '.command.sh').text
+            }
+            def h_align = scripts['RELOCATE3_LR_ALIGN (h)']
+            assert h_align.contains('--read-type hifi --reads reads/1/MSU7.Chr3_2M.ALL_reads_6X_100_500_1.fq.gz reads/2/MSU7.Chr3_2M.ALL_reads_6X_100_500_2.fq.gz')
+            assert scripts['RELOCATE3_LR_ALIGN (o)'].contains('--read-type ont-hq --bam given/given.bam')
+            ['h', 'o'].each { id ->
+                assert scripts["RELOCATE3_LR_PLACE (${id})".toString()].contains('--ref-te-annotation MSU7.Chr3_2M.fa.RepeatMasker.out')
+                assert scripts["RELOCATE3_LR_EXPORT (${id})".toString()].contains("--ref-absence ${id}.ref_absence.tsv.gz")
+            }
+            def cohort = scripts['RELOCATE3_COHORT']
+            assert cohort.contains('h=tables/1/ALL.repeat.all_nonref_insert.characTErized.txt')
+            assert cohort.contains('o=tables/2/ALL.repeat.all_nonref_insert.characTErized.txt')
+            assert cohort.contains('s=tables/3/ALL.repeat.all_nonref_insert.characTErized.txt')
+
+            // run-all's long-read layout: stage tables in longread/, the
+            // short-read-format files in results/
+            ['h', 'o'].each { id ->
+                def root = "${outputDir}/results/${id}"
+                ["longread/${id}.lr.bam", "longread/${id}.lr.bam.bai", "longread/${id}.lr.meta.tsv",
+                 "longread/${id}.signatures.tsv.gz", "longread/${id}.clusters.tsv.gz",
+                 "longread/${id}.te_hits.tsv.gz", "longread/${id}.calls.tsv.gz",
+                 "longread/${id}.sites.tsv.gz", "longread/${id}.te_insertions.fa",
+                 "longread/${id}.genotypes.tsv.gz", "longread/${id}.ref_absence.tsv.gz",
+                 'results/ALL.repeat.all_nonref_insert.characTErized.txt',
+                 'results/ALL.repeat.all_nonref_insert.high_conf.gff',
+                 'results/ALL.repeat.ref_absence.txt'].each { f -> assert new File("${root}/${f}").exists() : "${id}: ${f}" }
+            }
+        }
+    }
+
+    test("long-read samples without --repeatmasker: no LR_ABSENCE, no annotation options") {
+        tag "read_type"
+        options "-stub"
+
+        when {
+            def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+            def sheet = new File("${outputDir}/samplesheet_longread.csv")
+            sheet.parentFile.mkdirs()
+            sheet.text = "sample,fastq_1,read_type\nh,${reads}_1.fq.gz,hifi\n"
+            params {
+                input             = sheet.absolutePath
+                outdir            = "${outputDir}/results"
+                repeatmasker      = null
+                ref_te_family_map = "${baseDir}/tests/data/longread_tiny/README.md"
+            }
+        }
+
+        then {
+            def n = { String p -> workflow.trace.tasks().count { t -> t.name.tokenize(' ')[0].tokenize(':')[-1] == p } }
+            assert workflow.success
+            assert n('RELOCATE3_LR_ABSENCE') == 0
+            assert n('RELOCATE3_LR_EXPORT') == 1
+            assert n('RELOCATE3_ALIGN_GENOME') == 0
+            assert n('RELOCATE3_COHORT') == 1
+            // log.warn reaches the run log, not the captured console output
+            assert new File("${launchDir}/meta/nextflow.log").text.contains('--ref_te_family_map is used only with a long-read reference TE annotation')
+            def results = new File("${outputDir}/results/h/results")
+            assert new File(results, 'ALL.repeat.all_nonref_insert.characTErized.txt').exists()
+            assert !new File(results, 'ALL.repeat.ref_absence.txt').exists()
+            new File("${launchDir}/meta/trace.csv").readLines().drop(1).each { line ->
+                def f = line.split('\t')
+                if (f[3].contains('RELOCATE3_LR_')) {
+                    def (dir, prefix) = f[1].tokenize('/')
+                    def work = new File("${launchDir}/work/${dir}").listFiles().find { d -> d.name.startsWith(prefix) }
+                    def cmd = new File(work, '.command.sh').text
+                    assert !cmd.contains('--ref-te-annotation') && !cmd.contains('--family-map') && !cmd.contains('--ref-absence') : f[3]
+                }
+            }
+        }
+    }
+
+    // --long_read_ref_te_annotation replaces --repeatmasker for long-read
+    // samples only (short-read find-reference reads RepeatMasker .out only);
+    // the family map goes with whichever annotation long reads use.
+    [
+        [label: 'with --repeatmasker', repeatmasker: true],
+        [label: 'without --repeatmasker', repeatmasker: false],
+    ].each { c ->
+        test("--long_read_ref_te_annotation is the long-read annotation, ${c.label}") {
+            tag "read_type"
+            options "-stub"
+
+            when {
+                def reads = "${baseDir}/tests/data/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500"
+                def sheet = new File("${outputDir}/samplesheet_longread.csv")
+                sheet.parentFile.mkdirs()
+                sheet.text = "sample,fastq_1,fastq_2,read_type\n" +
+                    "h,${reads}_1.fq.gz,,hifi\n" +
+                    "s,${reads}_1.fq.gz,${reads}_2.fq.gz,short\n"
+                params {
+                    input                       = sheet.absolutePath
+                    outdir                      = "${outputDir}/results"
+                    long_read_ref_te_annotation = "${baseDir}/tests/data/longread_tiny/annotation.gff3"
+                    ref_te_family_map           = "${baseDir}/tests/data/longread_tiny/README.md"
+                }
+                if (!c.repeatmasker) {
+                    params.repeatmasker = null
+                }
+            }
+
+            then {
+                def n = { String p -> workflow.trace.tasks().count { t -> t.name.tokenize(' ')[0].tokenize(':')[-1] == p } }
+                assert workflow.success
+                assert n('RELOCATE3_LR_ABSENCE') == 1
+                assert !new File("${launchDir}/meta/nextflow.log").text.contains('--ref_te_family_map is used only')
+                // simple process name -> names staged in its task directory
+                // (stubs do not show every argument; the staged inputs do)
+                def staged = [:]
+                new File("${launchDir}/meta/trace.csv").readLines().drop(1).each { line ->
+                    def f = line.split('\t')
+                    def (dir, prefix) = f[1].tokenize('/')
+                    def work = new File("${launchDir}/work/${dir}").listFiles().find { d -> d.name.startsWith(prefix) }
+                    staged[f[3].tokenize(' ')[0].tokenize(':')[-1]] = work.list().toList()
+                }
+                ['RELOCATE3_LR_PLACE', 'RELOCATE3_LR_ABSENCE', 'RELOCATE3_LR_EXPORT'].each { p ->
+                    assert staged[p].contains('annotation.gff3') : p
+                    assert staged[p].contains('README.md') : p
+                    assert !staged[p].contains('MSU7.Chr3_2M.fa.RepeatMasker.out') : p
+                }
+                assert staged['RELOCATE3_FIND_INSERTIONS'].contains('MSU7.Chr3_2M.fa.RepeatMasker.out') == c.repeatmasker
+                assert !staged['RELOCATE3_FIND_INSERTIONS'].contains('annotation.gff3')
+                assert new File("${outputDir}/results/h/results/ALL.repeat.ref_absence.txt").exists()
+            }
+        }
+    }
+
     // A real run (stub mode would put the stub: block in .command.sh) with a
     // distinct, non-default value for every calling setting; each value must
     // follow its own flag in the right task's .command.sh. Option strings with

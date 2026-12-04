@@ -12,6 +12,10 @@ repos:
       - id: check-toml
       - id: check-ast
       - id: check-added-large-files
+        # The tiny long-read CI fixture's reads (1.8 MB together; built in
+        # make_simulation_new, see tests/data/longread_tiny/PROVENANCE.md)
+        # are the only exception to the 500 KB limit.
+        exclude: ^tests/data/longread_tiny/reads/
       - id: check-merge-conflict
       - id: check-executables-have-shebangs
       - id: check-shebang-scripts-are-executable

@@ -226,3 +226,61 @@ def test_software_environment_records_the_pixi_env(tmp_path):
     assert "container_engine: none" in record
     assert "container: none" in record
     assert "pixi_env: /some/env" in record
+
+
+def test_test_longread_profile():
+    """test_longread: the test profile's genome, library and short-read
+    annotation, plus the full GFF3 for long reads; its own sheet and outdir."""
+    cfg = _config("test_longread,pixi")
+    assert "process.executor" not in cfg
+    data = f"{ROOT}/tests/data"
+    expected = {
+        "params.input": f"{data}/samplesheet_longread.csv",
+        "params.genome": f"{data}/sim_genome/MSU7.Chr3_2M.fa",
+        "params.te_library": f"{data}/TE_lib/RiceTE.fa",
+        "params.repeatmasker": f"{data}/sim_genome/MSU7.Chr3_2M.fa.RepeatMasker.out",
+        "params.long_read_ref_te_annotation": f"{data}/sim_genome/MSU7.Chr3_2M.RepeatMasker.gff3",
+        "params.outdir": "results/nextflow_test_longread",
+    }
+    for key, value in expected.items():
+        assert cfg.get(key, "").strip("'\"") == value, (key, cfg.get(key))
+    sheet = (
+        (ROOT / "tests" / "data" / "samplesheet_longread.csv").read_text().splitlines()
+    )
+    rows = [line.split(",") for line in sheet[1:]]
+    header = sheet[0].split(",")
+    by_id = {r[0]: dict(zip(header, r)) for r in rows}
+    assert set(by_id) == {"hifi_tiny", "onthq_tiny", "chr3"}
+    assert by_id["hifi_tiny"]["read_type"] == "hifi"
+    assert by_id["onthq_tiny"]["read_type"] == "ont-hq"
+    assert by_id["chr3"]["read_type"] == "short"
+
+
+def test_test_longread_profile_extends_test():
+    """test_longread includes conf/test.config and overrides only the sheet,
+    the outdir and the long-read annotation: every other setting is the test
+    profile's."""
+    text = (ROOT / "conf" / "test_longread.config").read_text()
+    assert re.search(r"(?m)^\s*includeConfig\s+'test\.config'\s*$", text)
+    base = _config("test,pixi")
+    longread = _config("test_longread,pixi")
+    differs = {k for k in set(base) | set(longread) if base.get(k) != longread.get(k)}
+    assert differs == {
+        "params.input",
+        "params.outdir",
+        "params.long_read_ref_te_annotation",
+    }
+
+
+def test_lr_align_memory_grows_with_the_attempt():
+    """lr-align (minimap2 + samtools sort of a whole long-read sample) asks for
+    16 GB per attempt, more than its label (process_high, 8 GB); a profile's
+    resourceLimits still caps it."""
+    cfg = _config("pixi")
+    assert (
+        cfg["process.'withName:RELOCATE3_LR_ALIGN'.memory"]
+        == "{ 16.GB * task.attempt }"
+    )
+    assert cfg["process.'withLabel:process_high'.memory"] == "{ 8.GB * task.attempt }"
+    limits = _config("test_longread,pixi")
+    assert limits["process.resourceLimits.memory"] == "'8 GB'"

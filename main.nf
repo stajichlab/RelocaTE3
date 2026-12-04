@@ -68,12 +68,12 @@ workflow {
     // because nf-schema 3.0.0 applies validation.allowParamsSubstitution
     // (on in the test profile: ${params.test_data}) only in samplesheetToList.
     // Still before any task runs.
-    // Sheet rows [ meta (id), fastq_1, fastq_2, genotype_bam ] grouped into
-    // one item per sample, in sheet order:
-    // [ meta, [ R1 lanes ], [ R2 lanes ], genotype_bam or [] ].
-    ch_samples = channel.fromList(
-        groupLanes(samplesheetToList(params.input, "${projectDir}/assets/schema_input.json"))
-    )
+    // Sheet rows [ meta (id, read_type), fastq_1, fastq_2, genotype_bam, bam ]
+    // grouped into one item per sample, in sheet order (groupLanes):
+    //   short: [ meta, [ R1 lanes ], [ R2 lanes ], genotype_bam or [] ]
+    //   long:  [ meta, [ FASTQs ], [], bam or [] ]
+    // RELOCATE3 branches them on meta.read_type.
+    def samples = groupLanes(samplesheetToList(params.input, "${projectDir}/assets/schema_input.json"))
 
-    RELOCATE3(ch_samples)
+    RELOCATE3(channel.fromList(samples))
 }

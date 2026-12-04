@@ -1,0 +1,4 @@
+sample,fastq_1,fastq_2,read_type
+hifi_tiny,${params.test_data}/longread_tiny/reads/hifi.fastq.gz,,hifi
+onthq_tiny,${params.test_data}/longread_tiny/reads/ont-hq.fastq.gz,,ont-hq
+chr3,${params.test_data}/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500_1.fq.gz,${params.test_data}/sim_reads/MSU7.Chr3_2M.ALL_reads_6X_100_500_2.fq.gz,short
