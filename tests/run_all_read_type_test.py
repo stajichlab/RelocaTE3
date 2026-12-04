@@ -64,6 +64,18 @@ def test_read_type_defaults_to_short() -> None:
     assert batch.read_type == "short"
 
 
+def test_repeatmasker_help_names_the_long_read_formats() -> None:
+    """For long reads --repeatmasker also takes GFF3 or BED (lr-place/export/absence)."""
+    for sub in ("run-all", "run-batch"):
+        parser = cli.build_parser()
+        action = next(
+            a
+            for a in parser._subparsers._group_actions[0].choices[sub]._actions
+            if "--repeatmasker" in a.option_strings
+        )
+        assert "GFF3" in action.help and "BED" in action.help, sub
+
+
 def test_bad_read_type_rejected(tmp_path: Path, capsys) -> None:
     assert _run_all(tmp_path, "--read-type", "illumina") == 1
     assert "invalid choice: 'illumina'" in capsys.readouterr().err

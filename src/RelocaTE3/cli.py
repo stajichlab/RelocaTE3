@@ -623,8 +623,10 @@ def _add_pipeline_tuning_args(parser: argparse.ArgumentParser) -> None:
         "--repeatmasker",
         metavar="OUT",
         default=None,
-        help="RepeatMasker .out for the reference. Filters novel calls that land "
-        "on a known reference TE, and additionally emits all_ref_insert.{gff,txt}",
+        help="Reference TE annotation. Short reads: RepeatMasker .out; filters "
+        "novel calls that land on a known reference TE, and additionally emits "
+        "all_ref_insert.{gff,txt}. Long reads: RepeatMasker .out, GFF3 or BED; "
+        "enables lr-absence and the ref_te_boundary filter",
     )
 
     gt = parser.add_argument_group("Genotyping (step 7)")
