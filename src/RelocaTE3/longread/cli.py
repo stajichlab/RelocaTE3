@@ -391,6 +391,10 @@ def cmd_lr_signatures(args: argparse.Namespace) -> int:
         )
     log.info("placement stats: %s", placement_stats)
     log.info("signature stats: %s", signature_stats)
+    if signature_stats.get("duplicate_signatures"):
+        log.info("lr-signatures dropped %d duplicate signatures (same read, kind, "
+                 "read interval and locus from overlapping alignments)",
+                 signature_stats["duplicate_signatures"])  # fmt: skip
     log.info("lr-signatures wrote %s (%d signatures from %d placements)",
              out, counts.records_out, counts.records_in)  # fmt: skip
     return 0

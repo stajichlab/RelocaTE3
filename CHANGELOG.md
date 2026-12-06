@@ -33,6 +33,14 @@
   reused: every task's `meta` now carries `read_type`, so task hashes change
   and those tasks run again. Their outputs are unchanged.
 
+### Fixed
+
+- `lr-signatures` no longer writes the same `signature_id` twice when two
+  overlapping alignments of one read (e.g. two supplementaries) place the
+  same insertion or clip at the same locus; `lr-cluster` refused such files
+  (`duplicate signature_id`) on real ONT data. The first copy is kept and
+  the dropped ones are counted as `duplicate_signatures` in the stage log.
+
 ## 0.3.0rc1 — 2026-11-09
 
 First release with the Nextflow pipeline. 0.2.0 stopped at its second
