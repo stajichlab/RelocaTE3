@@ -275,6 +275,8 @@ def test_lr_absence_records_family_options_in_metadata(tmp_path: Path) -> None:
     meta, _ = _rows(tmp_path)
     assert (meta["families"], meta["family_map_sha256"],
             meta["include_non_te"]) == ("all", "none", "no")  # fmt: skip
+    # L7: unannotated deletions are not genotyped (zero counts, not measured).
+    assert meta["unannotated_genotyped"] == "no"
     fmap = tmp_path / "fam.tsv"
     fmap.write_text("Gypsy1\tGYPSY\nCopia1\tCOPIA\n")
     out2 = tmp_path / "two"

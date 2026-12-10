@@ -9,7 +9,9 @@ short-read ``characterize`` step. :func:`genotype_sites` runs both over a
 BAM/CRAM for a list of sites. Sites lr-place skipped (calls lr-call
 filtered, placement ``skipped``) are not genotyped (L7): they get class
 ``not_genotyped`` with zero counts, and neither their clusters nor the BAM
-are read for them.
+are read for them. So their clusters and signatures no longer need to be
+present: the check that every site's clusters and signatures exist covers
+genotyped sites only (intended, as in lr-place).
 """
 
 from __future__ import annotations

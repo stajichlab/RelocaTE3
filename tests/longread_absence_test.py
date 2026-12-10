@@ -842,6 +842,39 @@ def test_not_genotyped_unannotated_row_round_trips(tmp_path, monkeypatch):
                         "unannotated_deletion", "0.0000", "2", "1"]  # fmt: skip
 
 
+def test_unannotated_genotyped_metadata_written_and_read(tmp_path):
+    # L7: lr-absence no longer genotypes unannotated deletions, so their
+    # zero counts mean "not measured"; the schema line says so with
+    # unannotated_genotyped=no. A table without the key (written before L7,
+    # when they were genotyped) reads as "yes".
+    old = tmp_path / "old.tsv.gz"
+    write_ref_absences(old, iter(_absences()), read_type=ReadType.HIFI,
+                       reference_id="ref", annotation="rice.out",
+                       annotation_sha256="ab" * 32)  # fmt: skip
+    meta, rows = read_ref_absences(old)
+    assert meta["unannotated_genotyped"] == "yes"
+    assert list(rows) == _absences()
+    new = tmp_path / "new.tsv.gz"
+    write_ref_absences(new, iter(_absences()), read_type=ReadType.HIFI,
+                       reference_id="ref", annotation="rice.out",
+                       annotation_sha256="ab" * 32,
+                       extra_meta={"unannotated_genotyped": "no"})  # fmt: skip
+    meta, _ = read_ref_absences(new)
+    assert meta["unannotated_genotyped"] == "no"
+    with gzip.open(new, "rt") as fh:
+        assert "unannotated_genotyped=no" in fh.readline().rstrip("\n").split("\t")
+
+
+def test_unannotated_genotyped_metadata_must_be_yes_or_no(tmp_path):
+    path = tmp_path / "bad.tsv.gz"
+    write_ref_absences(path, iter(_absences()), read_type=ReadType.HIFI,
+                       reference_id="ref", annotation="rice.out",
+                       annotation_sha256="ab" * 32,
+                       extra_meta={"unannotated_genotyped": "false"})  # fmt: skip
+    with pytest.raises(ValueError, match="unannotated_genotyped"):
+        read_ref_absences(path)
+
+
 def test_read_ref_absences_requires_annotation_metadata(tmp_path):
     from RelocaTE3.longread import tables
 

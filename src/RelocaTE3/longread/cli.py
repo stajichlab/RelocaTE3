@@ -92,7 +92,9 @@ Separate from the eight insertion stages:
   ``--min-unannotated-support`` (default: the read type's
   ``default_min_support``) are dropped before genotyping. The metadata
   records ``families`` (comma list or ``all``), ``family_map_sha256``
-  (``none`` without one) and ``include_non_te`` (``yes``/``no``).
+  (``none`` without one), ``include_non_te`` (``yes``/``no``) and
+  ``unannotated_genotyped=no`` (L7: unannotated deletion rows are not
+  genotyped; their counts are zeros, not measurements).
   The BAM/CRAM must have an index (``.bai``/``.csi``/``.crai``, found by
   :func:`~RelocaTE3.longread.align.find_index`), checked before the
   evidence pass.
@@ -154,7 +156,8 @@ from RelocaTE3.longread.refte import (
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams, collect_signatures
 from RelocaTE3.longread.tables import (
-    read_calls, read_clusters, read_genotypes, read_ref_absences,
+    UNANNOTATED_GENOTYPED_KEY, read_calls, read_clusters, read_genotypes,
+    read_ref_absences,
     read_signatures, read_sites, read_te_hits,
     write_calls, write_clusters, write_genotypes, write_ref_absences,
     write_signatures, write_sites, write_te_hits,
@@ -1137,6 +1140,9 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
                 "families": ",".join(sorted(families)) if families else "all",
                 "family_map_sha256": map_sha,
                 "include_non_te": "yes" if args.include_non_te else "no",
+                # L7: unannotated deletions keep a row with zero counts but
+                # are not genotyped (genotype_absences); say so in the file.
+                UNANNOTATED_GENOTYPED_KEY: "no",
             },
         )  # fmt: skip
     by_class = Counter(r.genotype for r in rows)

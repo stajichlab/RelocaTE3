@@ -209,6 +209,18 @@ own alignment matrices). The sites do depend on the engine: abPOA and spoa
 can build different consensuses, so ``auto`` can give different results on
 machines with and without AVX2; the engine used is recorded in the
 ``lr-sites`` metadata, and a fixed engine gives reproducible runs.
+
+Filtered calls (L7, 2026-12-09): only calls lr-call passed are placed;
+every other call keeps one row as a ``skipped`` site (rule 7 onwards do
+not run for it). Their clusters and signatures are never read, so lr-place
+no longer requires them to be present: the integrity check that every
+call's clusters and every cluster's signatures exist now covers passed
+calls only (intended; lr-genotype likewise checks only the sites it
+genotypes). Known, pre-existing and unchanged: ties in rule 14 go to the
+smaller ``site_id`` in string order, so with 10 or more sites at one
+breakpoint ``...:bp.10`` sorts before ``...:bp.9``. It never mattered on
+the panels and changing it would change ``results/``; it is documented,
+not fixed.
 """
 
 from __future__ import annotations
@@ -1126,8 +1138,9 @@ def place_calls(
     call; filters kept): its clusters and signatures are never read. lr-call
     filters are final and only PASS rows reach ``results/``, so skipping
     them changes no exported file. Skipped sites still take part in
-    ``site_id`` numbering, and rule 19 (placement-independent: tier, call
-    position, family) still flags them; rule 14 ignores them as before.
+    ``site_id`` numbering, and rule 19 still checks them: it uses the
+    site's breakpoint and first family, which for a skipped site are the
+    call's position and family. Rule 14 ignores them as before.
 
     Temporary files live in a hidden directory under ``workdir`` that is
     removed on success and on failure. minimap2 runs only when at least one

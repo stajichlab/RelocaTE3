@@ -39,6 +39,13 @@ clusters match one copy :func:`merge_per_copy` merges them into one row.
 Coordinates are 0-based half-open on the reference; query coordinates are
 in read orientation and count hard clips (as in
 :class:`~RelocaTE3.longread.model.PlacementRecord`).
+
+L7 (2026-12-09): unannotated deletions (clusters matching no copy) are no
+longer genotyped; lr-export never writes them. Their rows keep class
+``unannotated_deletion`` with zero counts, and lr-absence records
+``unannotated_genotyped=no`` in the table's schema line so they are not
+mistaken for measured values (a table without the key predates L7, when
+they were genotyped; see :func:`~RelocaTE3.longread.tables.read_ref_absences`).
 """
 
 from __future__ import annotations
@@ -823,8 +830,9 @@ def genotype_absences(
 
     Raises:
         ValueError: If a parameter fails :func:`check_params`,
-            ``min_unannotated_support`` is below 1, or a sequence is not in
-            the alignment file.
+            ``min_unannotated_support`` is below 1, or the sequence of a
+            row matched to a copy is not in the alignment file (unmatched
+            rows are not genotyped, so their sequence is never looked up).
     """
     check_params(error_rate=error_rate, somatic_af=somatic_af,
                  min_depth=min_depth, min_mapq=min_mapq)  # fmt: skip
