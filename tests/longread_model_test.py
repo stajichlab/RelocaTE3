@@ -158,7 +158,7 @@ def test_placement_text_form_is_the_value():
     from RelocaTE3.longread.model import Placement
 
     assert [p.value for p in Placement] == [
-        "consensus", "single_read", "unplaced", "one_sided"]  # fmt: skip
+        "consensus", "single_read", "unplaced", "one_sided", "skipped"]  # fmt: skip
     for member in Placement:
         assert str(member) == f"{member}" == member.value
 

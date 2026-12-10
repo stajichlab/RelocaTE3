@@ -768,6 +768,52 @@ def test_lr_place_on_hand_written_tables(
     assert "sites by placement: unplaced PASS 1" in caplog.text
 
 
+def test_lr_place_loads_only_inputs_of_passed_calls(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # L7: a call filtered by lr-call is skipped; only the clusters and
+    # signatures of passed calls are loaded and handed to place_calls.
+    caplog.set_level("INFO")
+    keep, drop = _clip("c1", "r9", 20_000), _clip("c2", "r8", 30_000)
+    paths = {k: tmp_path / f"in.{k}.tsv.gz" for k in ("calls", "clusters", "sigs")}
+    write_signatures(paths["sigs"], [keep, drop], read_type=ReadType.HIFI,
+                     reference_id="ref")  # fmt: skip
+    write_clusters(paths["clusters"], [_cluster("k2", 20_000, [keep]),
+                                       _cluster("k3", 30_000, [drop])],
+                   read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
+    filtered = replace(_lr_call("ref:chr1:30000", 30_000, ("k3",)),
+                       filters=(FilterReason.LOW_SUPPORT,))  # fmt: skip
+    write_calls(paths["calls"], [_lr_call("ref:chr1:20000", 20_000, ("k2",)),
+                                 filtered],
+                read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
+    genome, lib = tmp_path / "g.fa", tmp_path / "te.fa"
+    genome.write_text(">chr1\n" + "ACGT" * 9000 + "\n")
+    lib.write_text(">synTE\nACGTACGT\n")
+    seen: dict[str, set] = {}
+    real = lr_cli.place_calls
+
+    def spy(calls, clusters, signatures, *a, **kw):
+        seen["clusters"], seen["signatures"] = set(clusters), set(signatures)
+        return real(calls, clusters, signatures, *a, **kw)
+
+    monkeypatch.setattr(lr_cli, "place_calls", spy)
+    out = tmp_path / "o"
+    assert main(["lr-place", "--sample", "S", "-o", str(out),
+                 "--calls", str(paths["calls"]), "--clusters", str(paths["clusters"]),
+                 "--signatures", str(paths["sigs"]), "--genome", str(genome),
+                 "--te-library", str(lib), "--consensus-engine", "spoa"]) == 0  # fmt: skip
+    assert seen == {"clusters": {"k2"}, "signatures": {"c1"}}
+    _, sites = read_sites(out / "S.sites.tsv.gz")
+    assert [(s.site_id, s.placement, s.call.filters) for s in sites] == [
+        ("ref:chr1:20000", Placement.UNPLACED, ()),
+        ("ref:chr1:30000", Placement.SKIPPED, (FilterReason.LOW_SUPPORT,)),
+    ]  # fmt: skip
+    row = _timing(out)[0]
+    assert (row["records_in"], row["records_out"]) == ("2", "2")
+    assert "lr-place: 1 calls to place, 1 skipped (filtered by lr-call)" in caplog.text
+    assert "sites by placement: skipped filtered 1, unplaced PASS 1" in caplog.text
+
+
 @pytest.mark.parametrize(
     "existing",
     [

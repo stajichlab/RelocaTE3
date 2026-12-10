@@ -335,6 +335,21 @@ def test_sites_round_trip_and_metadata(tmp_path):
     assert list(rows) == [_blank_te(s) for s in _sites()]
 
 
+def test_skipped_site_round_trips(tmp_path):
+    # L7: a call filtered by lr-call keeps a row, placement "skipped".
+    call1, call2 = _calls()
+    site = Site("site9", call2, 5000, "", Placement.SKIPPED, 0, 0, (), "", "")
+    path = tmp_path / "sites.tsv.gz"
+    write_sites(path, [site], read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="abpoa")  # fmt: skip
+    _, rows = read_sites(path)
+    (back,) = list(rows)
+    assert back == site and back.placement is Placement.SKIPPED
+    assert str(Placement.SKIPPED) == "skipped"
+    with gzip.open(path, "rt") as fh:
+        assert "\tskipped\t" in fh.read().splitlines()[2]
+
+
 def test_site_file_layout(tmp_path):
     path = tmp_path / "sites.tsv.gz"
     write_sites(path, _sites(), read_type=ReadType.ONT, reference_id=REF,

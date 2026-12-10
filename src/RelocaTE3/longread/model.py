@@ -358,13 +358,15 @@ class Placement(str, Enum):
 
     ``CONSENSUS`` from a multi-read consensus, ``SINGLE_READ`` from one read,
     ``ONE_SIDED`` from one junction only; ``UNPLACED`` keeps the call's
-    position.
+    position. ``SKIPPED`` marks a call lr-call filtered: it is not placed
+    (no consensus) and keeps the call's position.
     """
 
     CONSENSUS = "consensus"
     SINGLE_READ = "single_read"
     UNPLACED = "unplaced"
     ONE_SIDED = "one_sided"
+    SKIPPED = "skipped"
 
     def __str__(self) -> str:
         """Return the value, so text output is the same on every Python."""
@@ -383,8 +385,8 @@ class Site:
     """A placed TE insertion: an L3 call refined by its consensus.
 
     ``breakpoint`` is the 0-based insertion point (TSD =
-    reference[breakpoint - len(tsd) : breakpoint]); for an unplaced site it is
-    the call's position, and for a one-sided site placed from its right
+    reference[breakpoint - len(tsd) : breakpoint]); for an unplaced or
+    skipped site it is the call's position, and for a one-sided site placed from its right
     junction only it is the start of the right flank (the TSD start, not
     the insertion point). ``families`` is the ordered list of TE families in
     the insert (one item unless nested). ``split_from`` names the original

@@ -24,7 +24,9 @@ Each stage reads the previous stage's file and writes one file into
   one). The three tables must share read type and reference id; both
   outputs and their ``.partial`` files are checked for before any work.
   The FASTA is written first and the table last (it marks completion); a
-  failed table write removes the FASTA. With ``--ref-te-annotation``,
+  failed table write removes the FASTA. Calls lr-call filtered are not
+  placed (placement ``skipped``, one row each); only the clusters and
+  signatures of passed calls are loaded. With ``--ref-te-annotation``,
   sites of clip-only calls inside a same-family annotated copy or within
   the merge window of its start or end get the filter ``ref_te_boundary``
   (place.py rule 19, applied before dedup so a flagged site never wins
@@ -634,11 +636,22 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
         if annotation is not None:
             copies, ref_meta = _read_ref_te(
                 annotation, args, include_non_te=args.include_non_te)  # fmt: skip
-        call_meta, calls = read_calls(call_path)
-        clu_meta, clusters = read_clusters(clu_path)
-        sig_meta, signatures = read_signatures(sig_path)
+        call_meta, call_iter = read_calls(call_path)
+        clu_meta, cluster_iter = read_clusters(clu_path)
+        sig_meta, signature_iter = read_signatures(sig_path)
         _check_same_origin([(call_path, call_meta), (clu_path, clu_meta),
                             (sig_path, sig_meta)])  # fmt: skip
+        calls = list(_counted(call_iter, counts))
+        # Only calls lr-call passed are placed (the rest are skipped): keep
+        # only their clusters, and only those clusters' signatures.
+        n_place = sum(c.passed for c in calls)
+        log.info("lr-place: %d calls to place, %d skipped (filtered by lr-call)",
+                 n_place, len(calls) - n_place)  # fmt: skip
+        wanted = {cid for c in calls if c.passed for cid in c.cluster_ids}
+        clusters = {c.cluster_id: c for c in cluster_iter if c.cluster_id in wanted}
+        wanted_sigs = {sid for c in clusters.values() for sid in c.signature_ids}
+        signatures = {s.signature_id: s for s in signature_iter
+                      if s.signature_id in wanted_sigs}  # fmt: skip
         read_type = _read_type_of(call_meta, call_path)
         window = args.merge_window
         if window is None:
@@ -650,8 +663,7 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
         log.info("consensus engine: %s (requested %s)", engine,
                  args.consensus_engine)  # fmt: skip
         sites = place_calls(
-            _counted(calls, counts), {c.cluster_id: c for c in clusters},
-            {s.signature_id: s for s in signatures}, genome, library,
+            calls, clusters, signatures, genome, library,
             engine=engine, threads=args.threads, workdir=outdir,
             merge_window=window, stats=stats, ref_copies=copies,
         )  # fmt: skip
