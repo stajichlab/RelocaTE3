@@ -209,3 +209,5 @@ work/
 /validation/longread_l5b/output/
 # Long-read L6 parity check outputs (validation/longread_l6/run_parity.slurm)
 /validation/longread_l6/output/
+# Long-read L7 panels gate outputs (validation/longread_l7/run_panels.slurm)
+/validation/longread_l7/output/
