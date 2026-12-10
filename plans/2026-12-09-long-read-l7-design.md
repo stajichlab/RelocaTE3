@@ -49,11 +49,23 @@ rows only. So work on filtered calls can be skipped without changing any
 3. **lr-absence:** unannotated deletion clusters are no longer genotyped
    (never exported); their rows get `not_genotyped`. The whole-BAM scan is
    unchanged and measured on NB; if still too slow, a follow-up.
+   *Amended 2026-12-09 (implementation and review):* the rows keep class
+   `unannotated_deletion` (already their marker; the class column is never
+   `not_genotyped` in this table) with 0 alt/ref reads and 0.0 AF, interval
+   and `genotype_lr`; the cluster's evidence stays in `alt_reads_raw`,
+   `n_cigar`, `n_split` and the span. So that the zeros are explicitly
+   marked as "not measured", lr-absence writes `unannotated_genotyped=no`
+   in the table's schema line; `read_ref_absences` reports `yes` for a
+   table without the key (pre-L7, genotyped).
 4. **Readers/writers and export:** new enum values round-trip through the
    table readers; lr-export unchanged in behaviour (PASS only).
 5. **Docs:** L3/L5 "nothing dropped / filtered sites are genotyped" becomes
    "every call keeps a row; filtered calls are marked `skipped` /
-   `not_genotyped`".
+   `not_genotyped`". Also documented (module docstrings, 2026-12-09):
+   filtered calls no longer need their clusters/signatures present (the
+   integrity checks cover placed/genotyped rows only); the pre-existing
+   rule-14 `site_id` string tie-break (`.10` < `.9` with 10 or more sites
+   at one breakpoint) is unchanged.
 
 ## Invariants
 

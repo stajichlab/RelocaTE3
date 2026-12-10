@@ -58,6 +58,16 @@ long-read samples) write:
 
 There is no ``all_nonref_supporting`` file for long reads.
 
+The stage tables keep one row per call: ``sites`` and ``genotypes`` hold
+every call ``lr-call`` made, but only calls it passed (``filter`` ``PASS``)
+are placed and genotyped. A call it filtered has placement ``skipped`` (the
+call position, no TSD or consensus, no FASTA record) and genotype class
+``not_genotyped`` (zero read counts and allele fraction, not measured). In
+``ref_absence.tsv.gz`` deletions that match no annotated copy keep a row
+(class ``unannotated_deletion``) but are not genotyped either: their counts
+are zeros, and the schema line records ``unannotated_genotyped=no``. Only
+PASS sites and absent annotated copies reach ``results/``.
+
 GFF3 attribute fields
 ---------------------
 

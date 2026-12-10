@@ -81,6 +81,11 @@ Per cluster:
 5. Nothing is dropped: every cluster yields a row with `filter=PASS` or a
    fixed-order list of reasons (`no_te_hit`, `few_te_reads`,
    `family_discordant`, `low_support`, `low_te_fraction`).
+   *Amended 2026-12-09 (L7):* still true of `lr-call`, and every call keeps
+   one row in the later `sites` and `genotypes` tables, but filtered calls
+   are no longer placed or genotyped there: they are marked placement
+   `skipped` and genotype `not_genotyped`
+   (`plans/2026-12-09-long-read-l7-design.md`).
 6. Position = cluster median breakpoint (exact breakpoints are L4).
 
 Calls columns: `call_id`, `reference_id`, `sequence_id`, `position`, `tier`,

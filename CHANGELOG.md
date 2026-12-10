@@ -29,6 +29,17 @@
 
 ### Changed
 
+- **Long reads on whole genomes** (L7): `lr-place` and `lr-genotype` skip
+  calls that `lr-call` filtered. Each call still has one row in
+  `sites.tsv.gz` and `genotypes.tsv.gz`, marked placement `skipped` and
+  genotype class `not_genotyped` (zero counts); only the clusters and
+  signatures of passed calls are loaded. `lr-absence` no longer genotypes
+  deletions that match no annotated copy: their `unannotated_deletion` rows
+  have zero counts, and the table's schema line records
+  `unannotated_genotyped=no` (tables without it predate this change). The
+  `results/` files are unchanged (they hold PASS sites and annotated copies
+  only). On a real rice ONT sample nearly all of 461,913 calls are filtered;
+  placing and genotyping them all needed about 101 GB and over 22 h.
 - Short-read `-resume` caches from runs before long-read support are not
   reused: every task's `meta` now carries `read_type`, so task hashes change
   and those tasks run again. Their outputs are unchanged.
