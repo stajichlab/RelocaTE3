@@ -321,8 +321,10 @@ def test_not_genotyped_rows_change_nothing():
 
 def test_pass_not_genotyped_row_is_refused():
     # A PASS site is always genotyped; a not_genotyped PASS row is corrupt
-    # input and must not reach the characTErized status column.
-    with pytest.raises(ValueError, match="not_genotyped"):
+    # input and must not reach the characTErized status column. Since L7
+    # Task 3 the Site itself refuses it (a skipped site's call must have
+    # failed lr-call), before export_rows' own check is reached.
+    with pytest.raises(ValueError, match="skipped but call .* passed lr-call"):
         export_rows([_not_genotyped(100, filters=())], SAMPLE, "ALL")
 
 

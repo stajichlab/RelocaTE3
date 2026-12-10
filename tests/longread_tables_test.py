@@ -350,6 +350,25 @@ def test_skipped_site_round_trips(tmp_path):
         assert "\tskipped\t" in fh.read().splitlines()[2]
 
 
+def test_skipped_site_whose_call_passed_is_refused_on_read(tmp_path):
+    # L7: lr-genotype reads sites with read_sites; a skipped site whose
+    # call passed lr-call (filter PASS) is corrupt and refused clearly.
+    _, call2 = _calls()
+    site = Site("site9", call2, 5000, "", Placement.SKIPPED, 0, 0, (), "", "")
+    path = tmp_path / "sites.tsv.gz"
+    write_sites(path, [site], read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="abpoa")  # fmt: skip
+    with gzip.open(path, "rt") as fh:
+        text = fh.read()
+    assert "\tno_te_hit,low_support\t" in text
+    bad = tmp_path / "bad.tsv.gz"
+    with gzip.open(bad, "wt") as fh:
+        fh.write(text.replace("\tno_te_hit,low_support\t", "\tPASS\t"))
+    _, rows = read_sites(bad)
+    with pytest.raises(ValueError, match="skipped"):
+        list(rows)
+
+
 def test_site_file_layout(tmp_path):
     path = tmp_path / "sites.tsv.gz"
     write_sites(path, _sites(), read_type=ReadType.ONT, reference_id=REF,

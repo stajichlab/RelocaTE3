@@ -378,6 +378,8 @@ class Placement(str, Enum):
 
 
 _DNA = frozenset("ACGTN")
+#: Filters lr-place sets (never lr-call); see :class:`Site`.
+_PLACE_FILTERS = frozenset((FilterReason.DUPLICATE, FilterReason.REF_TE_BOUNDARY))
 
 
 @dataclass(frozen=True)
@@ -392,6 +394,12 @@ class Site:
     the insert (one item unless nested). ``split_from`` names the original
     call when a composite insert was split, else "". ``te_sequence`` is the
     consensus TE sequence (written to FASTA, not to the table).
+
+    lr-place skips exactly the calls lr-call filtered, so a skipped site's
+    call must carry at least one lr-call filter (lr-place's ``duplicate`` /
+    ``ref_te_boundary`` alone do not count). The converse is not enforced:
+    placed sites can carry lr-place's filters, and pre-L7 tables placed
+    filtered calls.
     """
 
     site_id: str
@@ -406,7 +414,18 @@ class Site:
     te_sequence: str
 
     def __post_init__(self) -> None:
-        """Reject negative positions or lengths, non-ACGTN bases, bad families."""
+        """Reject negative positions or lengths, non-ACGTN bases, bad families.
+
+        Also a skipped site whose call passed lr-call (see the class).
+        """
+        if self.placement == Placement.SKIPPED and not (
+            set(self.call.filters) - _PLACE_FILTERS
+        ):
+            raise ValueError(
+                f"site {self.site_id}: placement skipped but call "
+                f"{self.call.call_id} passed lr-call (filters "
+                f"{','.join(map(str, self.call.filters)) or 'PASS'}); only "
+                "calls lr-call filtered are skipped")  # fmt: skip
         if self.breakpoint < 0:
             raise ValueError(f"site {self.site_id}: negative breakpoint "
                              f"{self.breakpoint}")  # fmt: skip
@@ -521,7 +540,11 @@ class RefAbsence:
     margin over the runner-up. A deletion cluster that matches no annotated
     copy has ``genotype`` ``unannotated_deletion``, the copy fields
     ``copy_id``, ``family``, ``name`` and ``strand`` set to ``.`` and
-    ``copy_start``/``copy_end`` set to 0, and ``genotype_lr`` 0.0.
+    ``copy_start``/``copy_end`` set to 0, and ``genotype_lr`` 0.0. Since L7
+    lr-absence does not genotype such a row (never exported): its
+    ``alt_reads``, ``ref_reads``, AF and interval are 0 (the class says the
+    zeros mean "not measured"), its reads in ``alt_reads_raw``. Tables
+    written before L7 have measured values there; both are accepted.
 
     Attributes:
         copy_id: Annotated copy id, or ``.``.

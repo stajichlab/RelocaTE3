@@ -43,6 +43,7 @@ in read orientation and count hard clips (as in
 
 from __future__ import annotations
 
+import logging
 import os
 from bisect import bisect_left, bisect_right, insort
 from collections.abc import Collection, Iterable, Sequence
@@ -59,6 +60,8 @@ from RelocaTE3.longread.model import (
 )  # fmt: skip
 from RelocaTE3.longread.placements import placement_from_segment
 from RelocaTE3.longread.refte import RefCopy
+
+log = logging.getLogger(__name__)
 
 MIN_MAPQ = 20
 MIN_DEL = 50
@@ -782,10 +785,13 @@ def genotype_absences(
     alt / (alt + ref) (0.0 at depth 0) with :func:`wilson_interval`; the
     class is :func:`classify` of ``(alt, alt + ref)`` with
     ``somatic_insertion`` reported as ``somatic_loss``. An unmatched
-    cluster (copy None) gets ref reads counted over the cluster span as if
-    it were a copy, so its AF is still meaningful, but class
-    ``unannotated_deletion``, ``genotype_lr`` 0.0 and ``.``/0 copy fields.
-    Regions are read from one open file in ``(sequence, start)`` order.
+    cluster (copy None) is not genotyped (L7: lr-export never writes it,
+    and on a real genome they are most rows): no region of the BAM is read
+    for it, and its row has class ``unannotated_deletion`` (the marker),
+    0 ``alt_reads``/``ref_reads``, 0.0 AF, interval and ``genotype_lr``,
+    and ``.``/0 copy fields; its evidence stays in ``alt_reads_raw``,
+    ``n_cigar``, ``n_split`` and the deletion span. Matched rows' regions
+    are read from one open file in ``(sequence, start)`` order.
     ``n_cigar``/``n_split`` count all the cluster's reads. A copy longer
     than every read leaves neither alt nor ref reads eligible (depth 0):
     class ``other``, the evidence only in ``alt_reads_raw``.
@@ -805,11 +811,12 @@ def genotype_absences(
         min_depth: Fewest reads to classify; below it the class is ``other``.
         min_unannotated_support: Fewest distinct reads of an unmatched
             cluster for it to get a row (default 1: every one).
-        stats: If given, ``absences`` (rows), ``depth_zero``, ``low_depth``
-            (depth below ``min_depth``), ``alt_ineligible`` (alt reads too
-            short to be ref reads), ``unannotated_dropped`` (unmatched
-            clusters below ``min_unannotated_support``) and a count per
-            class are added.
+        stats: If given, ``absences`` (rows), ``genotyped`` (matched rows)
+            and ``not_genotyped`` (unannotated rows), then over genotyped
+            rows ``depth_zero``, ``low_depth`` (depth below ``min_depth``)
+            and ``alt_ineligible`` (alt reads too short to be ref reads),
+            ``unannotated_dropped`` (unmatched clusters below
+            ``min_unannotated_support``) and a count per class are added.
 
     Returns:
         One :class:`RefAbsence` per row not dropped, in the input order.
@@ -830,17 +837,20 @@ def genotype_absences(
                or len(set(cl.read_ids)) >= min_unannotated_support]  # fmt: skip
     dropped = n_in - len(matches)
 
+    # Only matched copies are genotyped (one BAM region each).
+    todo = {i: copy for i, (_, copy) in enumerate(matches) if copy is not None}
+
     def region(i: int) -> tuple[str, int, int]:
-        cl, copy = matches[i]
-        if copy is None:
-            return (cl.sequence_id, cl.start, cl.end)
+        copy = todo[i]
         return (copy.sequence_id, copy.start, copy.end)
 
     refs = [0] * len(matches)
     need = [0] * len(matches)
+    log.info("lr-absence: genotyped %d copy rows, %d unannotated deletion "
+             "rows not genotyped", len(todo), len(matches) - len(todo))  # fmt: skip
     with _open(bam, reference_fasta) as fh:
         lengths = dict(zip(fh.references, fh.lengths))
-        for i in sorted(range(len(matches)), key=region):
+        for i in sorted(todo, key=region):
             seq, start, end = region(i)
             lo, hi = _window(lengths, seq, start, end, flank, fh.filename)
             need[i] = hi - lo
@@ -848,13 +858,27 @@ def genotype_absences(
                 fh, lengths, seq, start, end, flank=flank, min_mapq=min_mapq,
                 min_del=min_del, merge_dist=merge_dist, min_piece=min_piece,
                 alt_reads=set(matches[i][0].read_ids)))  # fmt: skip
-    counts = dict.fromkeys(("absences", "depth_zero", "low_depth",
-                            "alt_ineligible", "unannotated_dropped",
-                            *ABSENCE_GENOTYPES), 0)  # fmt: skip
+    counts = dict.fromkeys(("absences", "genotyped", "not_genotyped",
+                            "depth_zero", "low_depth", "alt_ineligible",
+                            "unannotated_dropped", *ABSENCE_GENOTYPES), 0)  # fmt: skip
     counts["unannotated_dropped"] = dropped
     out = []
     for (cl, copy), ref, n in zip(matches, refs, need):
         raw = len(cl.read_ids)
+        if copy is None:
+            out.append(RefAbsence(
+                copy_id=NO_COPY, family=NO_COPY, name=NO_COPY,
+                sequence_id=cl.sequence_id, copy_start=0, copy_end=0,
+                strand=NO_COPY, del_start=cl.start, del_end=cl.end,
+                alt_reads=0, alt_reads_raw=raw, ref_reads=0,
+                allele_fraction=0.0, af_low=0.0, af_high=0.0,
+                genotype=UNANNOTATED, genotype_lr=0.0, n_cigar=cl.n_cigar,
+                n_split=cl.n_split,
+            ))  # fmt: skip
+            counts["absences"] += 1
+            counts["not_genotyped"] += 1
+            counts[UNANNOTATED] += 1
+            continue
         alt = sum(length >= n for length in cl.read_lengths)
         depth = alt + ref
         low, high = wilson_interval(alt, depth)
@@ -862,16 +886,10 @@ def genotype_absences(
                                somatic_af=somatic_af, min_depth=min_depth)  # fmt: skip
         if cls == "somatic_insertion":
             cls = "somatic_loss"
-        if copy is None:
-            cls, margin = UNANNOTATED, 0.0
-            cid = fam = name = strand = NO_COPY
-            cstart = cend = 0
-        else:
-            cid, fam, name, strand = copy.copy_id, copy.family, copy.name, copy.strand
-            cstart, cend = copy.start, copy.end
         out.append(RefAbsence(
-            copy_id=cid, family=fam, name=name, sequence_id=cl.sequence_id,
-            copy_start=cstart, copy_end=cend, strand=strand,
+            copy_id=copy.copy_id, family=copy.family, name=copy.name,
+            sequence_id=cl.sequence_id, copy_start=copy.start,
+            copy_end=copy.end, strand=copy.strand,
             del_start=cl.start, del_end=cl.end, alt_reads=alt,
             alt_reads_raw=raw, ref_reads=ref,
             allele_fraction=alt / depth if depth else 0.0, af_low=low,
@@ -879,6 +897,7 @@ def genotype_absences(
             n_cigar=cl.n_cigar, n_split=cl.n_split,
         ))  # fmt: skip
         counts["absences"] += 1
+        counts["genotyped"] += 1
         counts["depth_zero"] += depth == 0
         counts["low_depth"] += depth < min_depth
         counts["alt_ineligible"] += raw - alt
