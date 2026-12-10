@@ -1072,13 +1072,19 @@ def test_lr_place_help_lists_ref_te_options(capsys: pytest.CaptureFixture[str]) 
 
 
 def _genotype_tables(tmp_path: Path, *, sites_ref: str = "ref",
-                     sidecar_ref: str | None = None) -> list[str]:  # fmt: skip
-    """One unplaced site at chr1:500 with one clip read; r1 crosses as ref."""
-    clip = _clip("c1", "r9", 500)
+                     sidecar_ref: str | None = None,
+                     skipped: bool = False) -> list[str]:  # fmt: skip
+    """One unplaced site at chr1:500 with one clip read; r1 crosses as ref.
+
+    With ``skipped``, a second site at chr1:800 (cluster k3, read r8) whose
+    call lr-call filtered: placement ``skipped``.
+    """
+    clip, other = _clip("c1", "r9", 500), _clip("c2", "r8", 800)
     paths = {k: tmp_path / f"in.{k}.tsv.gz" for k in ("sites", "clusters", "sigs")}
-    write_signatures(paths["sigs"], [clip], read_type=ReadType.HIFI,
+    write_signatures(paths["sigs"], [clip, other], read_type=ReadType.HIFI,
                      reference_id="ref")  # fmt: skip
-    write_clusters(paths["clusters"], [_cluster("k2", 500, [clip])],
+    write_clusters(paths["clusters"], [_cluster("k2", 500, [clip]),
+                                       _cluster("k3", 800, [other])],
                    read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
     site = Site(
         site_id="ref:chr1:500", call=_lr_call("ref:chr1:500", 500, ("k2",)),
@@ -1086,7 +1092,13 @@ def _genotype_tables(tmp_path: Path, *, sites_ref: str = "ref",
         consensus_length=0, insert_length=0, families=("synTE",),
         split_from="", te_sequence="",
     )  # fmt: skip
-    write_sites(paths["sites"], [site], read_type=ReadType.HIFI,
+    sites = [site]
+    if skipped:
+        call = replace(_lr_call("ref:chr1:800", 800, ("k3",)),
+                       filters=(FilterReason.LOW_SUPPORT,))  # fmt: skip
+        sites.append(replace(site, site_id="ref:chr1:800", call=call, breakpoint=800,
+                             placement=Placement.SKIPPED))  # fmt: skip
+    write_sites(paths["sites"], sites, read_type=ReadType.HIFI,
                 reference_id=sites_ref, consensus_engine="spoa")  # fmt: skip
     bam = tmp_path / "x.lr.bam"
     header = pysam.AlignmentHeader.from_dict(
@@ -1123,6 +1135,38 @@ def test_lr_genotype_on_hand_written_tables(
         "lr-genotype", "ok", "1", "1")  # fmt: skip
     assert "genotypes by class: heterozygous 1" in caplog.text
     assert "sidecar" in caplog.text and "matches" in caplog.text
+
+
+def test_lr_genotype_skips_sites_lr_place_skipped(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # L7: a skipped site gets a not_genotyped row; only the clusters and
+    # signatures of genotyped sites are loaded and handed to genotype_sites.
+    caplog.set_level("INFO")
+    seen: dict[str, set] = {}
+    real = lr_cli.genotype_sites
+
+    def spy(sites, clusters, signature_reads, *a, **kw):
+        seen["clusters"], seen["signatures"] = set(clusters), set(signature_reads)
+        return real(sites, clusters, signature_reads, *a, **kw)
+
+    monkeypatch.setattr(lr_cli, "genotype_sites", spy)
+    out = tmp_path / "o"
+    assert main(["lr-genotype", "--sample", "S", "-o", str(out), "--min-depth",
+                 "2", *_genotype_tables(tmp_path, skipped=True)]) == 0  # fmt: skip
+    assert seen == {"clusters": {"k2"}, "signatures": {"c1"}}
+    _, genotypes = read_genotypes(out / "S.genotypes.tsv.gz")
+    g, skip = list(genotypes)
+    # The genotyped site is unchanged by its skipped neighbour.
+    assert (g.site.site_id, g.alt_reads, g.ref_reads, g.allele_fraction,
+            g.genotype) == ("ref:chr1:500", 1, 1, 0.5, "heterozygous")  # fmt: skip
+    assert (skip.site.site_id, skip.site.placement, skip.alt_reads, skip.ref_reads,
+            skip.allele_fraction, skip.genotype) == (
+        "ref:chr1:800", Placement.SKIPPED, 0, 0, 0.0, "not_genotyped")  # fmt: skip
+    row = _timing(out)[0]
+    assert (row["records_in"], row["records_out"]) == ("2", "2")
+    assert "lr-genotype: 1 sites to genotype, 1 skipped (not placed)" in caplog.text
+    assert "genotypes by class: heterozygous 1, not_genotyped 1" in caplog.text
 
 
 def test_lr_genotype_refuses_existing_output(tmp_path: Path) -> None:

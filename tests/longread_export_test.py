@@ -8,6 +8,7 @@ check the format against the short-read writers themselves.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -299,6 +300,30 @@ def test_non_pass_sites_are_excluded():
     low = _gt(500, "ACGT", "mPing", filters=(FilterReason.LOW_SUPPORT,))
     dup = _gt(900, "ACGT", "mPing", filters=(FilterReason.DUPLICATE,))
     assert export_rows([low, HOM, dup], SAMPLE, "ALL") == ([HOM_NONREF], [HOM_CHAR])
+
+
+def _not_genotyped(bp: int, filters: tuple[FilterReason, ...] = (
+        FilterReason.LOW_SUPPORT,)) -> Genotype:  # fmt: skip
+    """L7: a site lr-place skipped (call filtered by lr-call), not genotyped."""
+    site = dataclasses.replace(_gt(bp, "", "mPing", filters=filters).site,
+                               placement=Placement.SKIPPED)  # fmt: skip
+    return Genotype(site=site, alt_reads=0, ref_reads=0, allele_fraction=0.0,
+                    af_low=0.0, af_high=0.0, genotype="not_genotyped",
+                    genotype_lr=0.0)  # fmt: skip
+
+
+def test_not_genotyped_rows_change_nothing():
+    # L7: not_genotyped rows belong to filtered calls, which are dropped
+    # before any status mapping; the output is the same as without them.
+    rows = [_not_genotyped(100), HOM, _not_genotyped(20000)]
+    assert export_rows(rows, SAMPLE, "ALL") == export_rows([HOM], SAMPLE, "ALL")
+
+
+def test_pass_not_genotyped_row_is_refused():
+    # A PASS site is always genotyped; a not_genotyped PASS row is corrupt
+    # input and must not reach the characTErized status column.
+    with pytest.raises(ValueError, match="not_genotyped"):
+        export_rows([_not_genotyped(100, filters=())], SAMPLE, "ALL")
 
 
 def test_empty_input():

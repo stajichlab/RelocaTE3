@@ -426,8 +426,14 @@ class Site:
                                  f"non-empty and comma-free: {family!r}")  # fmt: skip
 
 
-GENOTYPES = ("homozygous", "heterozygous", "somatic_insertion", "other")
-"""Genotype classes, in tie-break order (``other`` covers absent and low depth)."""
+NOT_GENOTYPED = "not_genotyped"
+"""Class of a site lr-place skipped (its call failed lr-call): never genotyped."""
+
+GENOTYPES = ("homozygous", "heterozygous", "somatic_insertion", "other",
+             NOT_GENOTYPED)  # fmt: skip
+"""Genotype classes: :func:`~RelocaTE3.longread.genotype.classify`'s four in
+tie-break order (``other`` covers absent and low depth), then
+:data:`NOT_GENOTYPED`."""
 
 
 @dataclass(frozen=True)
@@ -439,6 +445,12 @@ class Genotype:
     interval ``[af_low, af_high]``; all three are 0.0 when depth is 0.
     ``genotype`` is one of :data:`GENOTYPES`; ``genotype_lr`` is the
     natural-log likelihood margin of the class over the runner-up.
+
+    A site lr-place skipped (:attr:`Placement.SKIPPED`) is not genotyped:
+    its class is :data:`NOT_GENOTYPED` and every count, fraction and the
+    margin are 0 (no NA in the table; the class says the zeros mean "not
+    measured"). The two go together: a skipped site must be
+    ``not_genotyped`` and a ``not_genotyped`` row must be a skipped site.
     """
 
     site: Site
@@ -468,6 +480,16 @@ class Genotype:
         if not self.genotype_lr >= 0.0:  # also rejects NaN
             raise ValueError(f"genotype {sid}: negative genotype_lr "
                              f"{self.genotype_lr}")  # fmt: skip
+        skipped = self.site.placement == Placement.SKIPPED
+        if skipped != (self.genotype == NOT_GENOTYPED):
+            raise ValueError(f"genotype {sid}: placement {self.site.placement} "
+                             f"with class {self.genotype!r} (a skipped site is "
+                             f"{NOT_GENOTYPED!r}, and only a skipped site)")  # fmt: skip
+        if self.genotype == NOT_GENOTYPED and (
+            self.alt_reads or self.ref_reads or self.af_high or self.genotype_lr
+        ):
+            raise ValueError(f"genotype {sid}: a {NOT_GENOTYPED!r} row has 0 "
+                             f"counts, fractions and genotype_lr")  # fmt: skip
 
 
 # Classes of a RefAbsence: genotype.classify's order (somatic_insertion

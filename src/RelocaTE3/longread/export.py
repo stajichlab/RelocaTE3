@@ -138,7 +138,10 @@ Reference absences (``lr-export --ref-absence``)
 
 Only PASS sites are exported (``call.passed``; lr-place adds
 ``DUPLICATE``, and with ``--ref-te-annotation`` ``REF_TE_BOUNDARY``, to the
-call filters).
+call filters). Sites lr-place skipped (class ``not_genotyped``, L7) belong
+to filtered calls and are dropped with the other non-PASS rows, so the
+status column never holds ``not_genotyped``; a PASS ``not_genotyped`` row
+is corrupt input and is refused.
 """
 
 from __future__ import annotations
@@ -149,7 +152,9 @@ from RelocaTE3.characterize import _format_family_support, _format_number
 from RelocaTE3.insertions import (
     _row_to_gff, _te_family_concordance, _te_family_metadata_columns,
 )  # fmt: skip
-from RelocaTE3.longread.model import NO_HIT, Genotype, Placement, RefAbsence
+from RelocaTE3.longread.model import (
+    NO_HIT, NOT_GENOTYPED, Genotype, Placement, RefAbsence,
+)  # fmt: skip
 from RelocaTE3.models import Insertion
 
 UNKNOWN_TSD = "UNK"
@@ -320,9 +325,15 @@ def export_rows(
 
     Raises:
         ValueError: If a site's sequence is missing from ``sequence_order``,
-            or a PASS call has ``MAX_VOTE_READS`` reads or more.
+            a PASS call has ``MAX_VOTE_READS`` reads or more, or a PASS
+            site is ``not_genotyped``.
     """
-    rows = [(gt, _insertion(gt, te_name)) for gt in genotypes if gt.site.call.passed]
+    passed = [gt for gt in genotypes if gt.site.call.passed]
+    for gt in passed:
+        if gt.genotype == NOT_GENOTYPED:
+            raise ValueError(f"site {gt.site.site_id}: PASS but {NOT_GENOTYPED} "
+                             f"(lr-place skips only filtered calls)")  # fmt: skip
+    rows = [(gt, _insertion(gt, te_name)) for gt in passed]
     if sequence_order is None:
         rank = {name: name for name in {ins.chrom for _, ins in rows}}
     else:

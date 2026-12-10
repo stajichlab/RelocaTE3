@@ -25,6 +25,7 @@ from RelocaTE3.longread.model import (
 from RelocaTE3.longread.tables import write_genotypes, write_ref_absences
 from tests.longread_export_test import (
     HET, HET_CHAR, HET_NONREF, HOM, HOM_CHAR, HOM_NONREF, _char_fam, _fam, _gt,
+    _not_genotyped,
 )  # fmt: skip
 
 SAMPLE = "S1"
@@ -181,6 +182,23 @@ def test_golden_files(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         "lr-export", "ok", "4", "3")  # fmt: skip
     assert ("exported by genotype: homozygous 1, heterozygous 1, "
             "somatic_insertion 1") in caplog.text  # fmt: skip
+
+
+def test_not_genotyped_rows_write_identical_files(tmp_path: Path) -> None:
+    # L7: sites lr-place skipped are in the genotypes table as
+    # not_genotyped; lr-export exports PASS sites only, so every file is
+    # byte-identical to an export without those rows.
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    rc, plain = _export(tmp_path / "a", [SOMATIC, LOW, HET, HOM])
+    assert rc == 0
+    rows = [_not_genotyped(50), SOMATIC, LOW, _not_genotyped(300000), HET, HOM]
+    rc, mixed = _export(tmp_path / "b", rows)
+    assert rc == 0
+    for name in OUTPUTS:
+        assert (mixed / name).read_bytes() == (plain / name).read_bytes(), name
+    row = _timing(mixed)[0]
+    assert (row["records_in"], row["records_out"]) == ("6", "3")
 
 
 def test_te_name_names_the_files(tmp_path: Path) -> None:

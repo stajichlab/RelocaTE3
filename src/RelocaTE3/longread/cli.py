@@ -43,7 +43,10 @@ Each stage reads the previous stage's file and writes one file into
   Wilson interval, genotype class; the sites' consensus engine in the
   schema line). The three tables must share read type and reference id,
   and the BAM/CRAM's sidecar, if any, must match them. No calls file is
-  read: the sites table holds each call's cluster ids.
+  read: the sites table holds each call's cluster ids. Sites lr-place
+  skipped are not genotyped (class ``not_genotyped``, zero counts, one row
+  each; no BAM fetch); only the clusters and signatures of the other sites
+  are loaded.
 - ``lr-export``: genotypes -> the short-read per-sample files, named as
   the short-read path names them, ``<target>.<te-name>.all_nonref_insert``
   + ``.txt``, ``.gff``, the ``write_insertion_tiers`` tiers
@@ -137,8 +140,8 @@ from RelocaTE3.longread.genotype import (
     genotype_sites,
 )  # fmt: skip
 from RelocaTE3.longread.model import (
-    ABSENCE_GENOTYPES, GENOTYPES, NO_COPY, CallTier, FilterReason, Reference,
-    ReadType, TeHit,
+    ABSENCE_GENOTYPES, GENOTYPES, NO_COPY, CallTier, FilterReason, Placement,
+    Reference, ReadType, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
     place_calls, write_insert_fasta,
@@ -725,9 +728,13 @@ def cmd_lr_genotype(args: argparse.Namespace) -> int:
                  "min_depth=%d", args.min_mapq, args.error_rate,
                  args.somatic_af, args.min_depth)  # fmt: skip
         sites = list(_counted(site_iter, counts))
-        # Keep only what the sites need: their clusters, and a read id (not
+        # Sites lr-place skipped are not genotyped (class not_genotyped).
+        # Keep only what the others need: their clusters, and a read id (not
         # the whole signature, with its sequences) per member signature.
-        wanted = {cid for s in sites for cid in s.call.cluster_ids}
+        todo = [s for s in sites if s.placement != Placement.SKIPPED]
+        log.info("lr-genotype: %d sites to genotype, %d skipped (not placed)",
+                 len(todo), len(sites) - len(todo))  # fmt: skip
+        wanted = {cid for s in todo for cid in s.call.cluster_ids}
         clusters = {c.cluster_id: c for c in cluster_iter if c.cluster_id in wanted}
         wanted_sigs = {sid for c in clusters.values() for sid in c.signature_ids}
         signature_reads = {s.signature_id: s.read_id for s in signature_iter
@@ -1519,7 +1526,8 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
          "Count each site's alt reads (its call's reads) and ref reads "
          "(alignments crossing the empty site), and write the allele "
          "fraction, its 95% Wilson interval and the genotype class "
-         "(homozygous, heterozygous, somatic_insertion, other) to "
+         "(homozygous, heterozygous, somatic_insertion, other; "
+         "not_genotyped for sites lr-place skipped) to "
          "<outdir>/<sample>.genotypes.tsv.gz. The sites, clusters and "
          "signatures must share read type and reference id. Appends a row to "
          "<outdir>/timing.tsv."),

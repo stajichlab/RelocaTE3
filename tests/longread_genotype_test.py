@@ -5,16 +5,18 @@ Expected values are worked by hand (natural logs, 4 dp) in the comments.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pysam
 import pytest
 
+import RelocaTE3.longread.genotype as genotype_mod
 from RelocaTE3.longread.genotype import (
     classify, genotype_sites, is_ref_read, wilson_interval,
 )  # fmt: skip
 from RelocaTE3.longread.model import (
-    Call, CallTier, Cluster, Locus, Placement, Site,
+    Call, CallTier, Cluster, FilterReason, Locus, Placement, Site,
 )  # fmt: skip
 
 # --- wilson_interval -------------------------------------------------------
@@ -392,7 +394,7 @@ def test_genotype_sites_counts_alt_and_ref_reads(tmp_path: Path) -> None:
     assert (empty.genotype, empty.genotype_lr) == ("other", 0.0)
     assert stats == {"sites": 2, "depth_zero": 1, "low_depth": 1,
                      "homozygous": 0, "heterozygous": 1, "somatic_insertion": 0,
-                     "other": 1}  # fmt: skip
+                     "other": 1, "not_genotyped": 0}  # fmt: skip
 
 
 def test_genotype_sites_thresholds_are_passed_on(tmp_path: Path) -> None:
@@ -465,3 +467,85 @@ def test_genotype_sites_rejects_bad_parameters(tmp_path: Path, kwargs) -> None:
     bam = _write_bam(tmp_path / "x.bam")
     with pytest.raises(ValueError):
         genotype_sites([], CLUSTERS, SIGNATURE_READS, bam, **kwargs)
+
+
+# --- L7: sites lr-place skipped are not genotyped ---------------------------
+
+
+def _skipped(site_id: str, bp: int, cluster_ids: tuple[str, ...],
+             sequence: str = "Chr3") -> Site:  # fmt: skip
+    site = _site(site_id, bp, cluster_ids)
+    call = dataclasses.replace(
+        site.call, filters=(FilterReason.LOW_SUPPORT,),
+        locus=Locus("ref", sequence, bp, bp, "+"))  # fmt: skip
+    return dataclasses.replace(site, call=call, placement=Placement.SKIPPED,
+                               consensus_length=0, insert_length=0)  # fmt: skip
+
+
+_ALIGNMENT_FILE = pysam.AlignmentFile
+
+
+class _FetchSpy:
+    """pysam.AlignmentFile wrapper recording every fetch region."""
+
+    calls: list[tuple[str, int, int]] = []
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._fh = _ALIGNMENT_FILE(*args, **kwargs)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._fh.close()
+
+    def __getattr__(self, name):
+        return getattr(self._fh, name)
+
+    def fetch(self, seq, lo, hi):
+        _FetchSpy.calls.append((seq, lo, hi))
+        return self._fh.fetch(seq, lo, hi)
+
+
+def test_skipped_site_is_not_genotyped_without_touching_the_bam(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The skipped sites name a cluster that is not loaded (k9) and a
+    # sequence missing from the BAM (chrX): genotyping either would raise.
+    bam = _write_bam(tmp_path / "x.bam")
+    _FetchSpy.calls = []
+    monkeypatch.setattr(genotype_mod.pysam, "AlignmentFile", _FetchSpy)
+    sites = [_skipped("ref:Chr3:3000", 3000, ("k9",)),
+             _site("ref:Chr3:10000", BP, ("k1", "k2")),
+             _skipped("ref:chrX:500", 500, ("k9",), sequence="chrX")]  # fmt: skip
+    stats: dict[str, int] = {}
+    skip1, g, skip2 = genotype_sites(sites, CLUSTERS, SIGNATURE_READS, bam,
+                                     stats=stats)  # fmt: skip
+    assert _FetchSpy.calls == [("Chr3", BP - 100, BP + 100)]
+    for skipped, site in ((skip1, sites[0]), (skip2, sites[2])):
+        assert skipped.site is site
+        assert (skipped.alt_reads, skipped.ref_reads, skipped.allele_fraction,
+                skipped.af_low, skipped.af_high, skipped.genotype,
+                skipped.genotype_lr) == (0, 0, 0.0, 0.0, 0.0, "not_genotyped", 0.0)  # fmt: skip
+    # The genotyped site is the same as without the skipped ones.
+    (alone,) = genotype_sites([sites[1]], CLUSTERS, SIGNATURE_READS, bam)
+    assert g == alone and (g.alt_reads, g.ref_reads, g.genotype) == (
+        6,
+        9,
+        "heterozygous",
+    )
+    # Skipped sites count as sites and as not_genotyped, not as low depth.
+    assert stats == {"sites": 3, "depth_zero": 0, "low_depth": 0,
+                     "homozygous": 0, "heterozygous": 1, "somatic_insertion": 0,
+                     "other": 0, "not_genotyped": 2}  # fmt: skip
+
+
+def test_filtered_but_placed_site_is_still_genotyped(tmp_path: Path) -> None:
+    # Keyed on placement, not on call.passed: lr-place's own filters
+    # (DUPLICATE, REF_TE_BOUNDARY) leave the site placed and genotyped.
+    bam = _write_bam(tmp_path / "x.bam")
+    site = _site("ref:Chr3:10000", BP, ("k1", "k2"))
+    dup = dataclasses.replace(site, call=dataclasses.replace(
+        site.call, filters=(FilterReason.DUPLICATE,)))  # fmt: skip
+    (g,) = genotype_sites([dup], CLUSTERS, SIGNATURE_READS, bam)
+    assert (g.alt_reads, g.ref_reads, g.genotype) == (6, 9, "heterozygous")

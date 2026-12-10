@@ -521,6 +521,23 @@ def test_genotype_file_layout(tmp_path):
                     "12.3456"]  # fmt: skip
 
 
+def test_not_genotyped_row_round_trips(tmp_path):
+    # L7: a site lr-place skipped keeps a genotype row, class
+    # "not_genotyped", with 0 counts and 0.0000 fractions (not empty).
+    _, call2 = _calls()
+    site = Site("site9", call2, 5000, "", Placement.SKIPPED, 0, 0, (), "", "")
+    rows_in = [*_genotypes(), Genotype(site, 0, 0, 0.0, 0.0, 0.0, "not_genotyped", 0.0)]
+    path = tmp_path / "genotypes.tsv.gz"
+    assert write_genotypes(path, rows_in, read_type=ReadType.ONT, reference_id=REF,
+                           consensus_engine="abpoa") == 5  # fmt: skip
+    _, rows = read_genotypes(path)
+    back = list(rows)
+    assert back[-1] == rows_in[-1] and back[-1].site.placement is Placement.SKIPPED
+    with gzip.open(path, "rt") as fh:
+        tail = fh.read().splitlines()[-1].split("\t")[len(SITE_COLUMNS) :]
+    assert tail == ["0", "0", "0.0000", "0.0000", "0.0000", "not_genotyped", "0.0000"]
+
+
 def test_read_genotypes_rejects_sites_file(tmp_path):
     path = tmp_path / "sites.tsv.gz"
     write_sites(path, _sites(), read_type=ReadType.ONT, reference_id=REF,

@@ -6,7 +6,10 @@ fraction gets a 95% Wilson interval (:func:`wilson_interval`) and the class
 comes from a binomial likelihood (:func:`classify`). Long reads have no
 RelocaTE2 counterpart, so this is new logic; class names match the
 short-read ``characterize`` step. :func:`genotype_sites` runs both over a
-BAM/CRAM for a list of sites.
+BAM/CRAM for a list of sites. Sites lr-place skipped (calls lr-call
+filtered, placement ``skipped``) are not genotyped (L7): they get class
+``not_genotyped`` with zero counts, and neither their clusters nor the BAM
+are read for them.
 """
 
 from __future__ import annotations
@@ -17,7 +20,9 @@ from collections.abc import Mapping, Sequence
 
 import pysam
 
-from RelocaTE3.longread.model import GENOTYPES, Cluster, Genotype, Site
+from RelocaTE3.longread.model import (
+    GENOTYPES, NOT_GENOTYPED, Cluster, Genotype, Placement, Site,
+)  # fmt: skip
 
 REF_FLANK = 100
 MIN_MAPQ = 20
@@ -241,7 +246,15 @@ def genotype_sites(
     min_depth: int = MIN_DEPTH,
     stats: dict[str, int] | None = None,
 ) -> list[Genotype]:
-    """Genotype every site from its alt reads and the BAM/CRAM's ref reads.
+    """Genotype every placed site from its alt reads and the BAM/CRAM's ref reads.
+
+    A site with placement :attr:`~Placement.SKIPPED` (its call failed
+    lr-call) is not genotyped: its row has class ``not_genotyped``, 0 alt
+    and ref reads, AF and interval 0.0 and margin 0.0; its clusters need
+    not be in ``clusters`` and no alignment is fetched for it. The key is
+    the placement (what lr-place decided), not ``call.passed``: lr-place
+    adds ``DUPLICATE``/``REF_TE_BOUNDARY`` to placed sites, which are still
+    genotyped as before.
 
     Alt reads are the distinct read ids of the signatures of the site's call
     clusters; the parts of a split site share one call and so one alt set
@@ -257,8 +270,9 @@ def genotype_sites(
     ``(alt, alt + ref)``.
 
     Args:
-        sites: Sites to genotype.
-        clusters: Cluster id -> cluster, for at least the sites' clusters.
+        sites: Sites to genotype (skipped ones get ``not_genotyped``).
+        clusters: Cluster id -> cluster, for at least the clusters of the
+            sites that are not skipped.
         signature_reads: Signature id -> read id, for at least the clusters'
             signatures (a map of read ids, not whole signatures, keeps the
             sequences out of memory).
@@ -271,23 +285,26 @@ def genotype_sites(
         error_rate: Per-read error rate for :func:`classify`.
         somatic_af: Somatic allele fraction for :func:`classify`.
         min_depth: Fewest reads to classify; below it the class is ``other``.
-        stats: If given, filled with ``sites``, ``depth_zero``,
-            ``low_depth`` (depth below ``min_depth``, depth 0 included) and
-            a count per genotype class.
+        stats: If given, filled with ``sites`` (all, skipped included),
+            ``depth_zero``, ``low_depth`` (depth below ``min_depth``, depth
+            0 included; genotyped sites only) and a count per genotype
+            class (``not_genotyped`` = skipped sites).
 
     Returns:
         One genotype per site, in the input order.
 
     Raises:
-        ValueError: If a site names a cluster missing from ``clusters``, a
+        ValueError: If a genotyped site names a cluster missing from ``clusters``, a
             cluster names a signature missing from ``signature_reads``, a
             site's sequence is not in the alignment file, or a parameter
             fails :func:`check_params`.
     """
     check_params(error_rate=error_rate, somatic_af=somatic_af,
                  min_depth=min_depth, min_mapq=min_mapq)  # fmt: skip
-    alts = [_alt_reads(s, clusters, signature_reads) for s in sites]
-    order = sorted(range(len(sites)), key=lambda i: (
+    todo = [s.placement != Placement.SKIPPED for s in sites]
+    alts = [_alt_reads(s, clusters, signature_reads) if t else set()
+            for s, t in zip(sites, todo)]  # fmt: skip
+    order = sorted((i for i in range(len(sites)) if todo[i]), key=lambda i: (
         sites[i].call.locus.reference_id, sites[i].call.locus.sequence_id,
         sites[i].breakpoint))  # fmt: skip
     refs = [0] * len(sites)
@@ -313,7 +330,15 @@ def genotype_sites(
             refs[i] = len(names)
     counts = dict.fromkeys(("sites", "depth_zero", "low_depth", *GENOTYPES), 0)
     genotypes = []
-    for site, alt_set, ref in zip(sites, alts, refs):
+    for site, alt_set, ref, t in zip(sites, alts, refs, todo):
+        counts["sites"] += 1
+        if not t:
+            genotypes.append(Genotype(
+                site=site, alt_reads=0, ref_reads=0, allele_fraction=0.0,
+                af_low=0.0, af_high=0.0, genotype=NOT_GENOTYPED, genotype_lr=0.0,
+            ))  # fmt: skip
+            counts[NOT_GENOTYPED] += 1
+            continue
         alt = len(alt_set)
         depth = alt + ref
         low, high = wilson_interval(alt, depth)
@@ -324,7 +349,6 @@ def genotype_sites(
             allele_fraction=alt / depth if depth else 0.0, af_low=low,
             af_high=high, genotype=cls, genotype_lr=margin,
         ))  # fmt: skip
-        counts["sites"] += 1
         counts["depth_zero"] += depth == 0
         counts["low_depth"] += depth < min_depth
         counts[cls] += 1
