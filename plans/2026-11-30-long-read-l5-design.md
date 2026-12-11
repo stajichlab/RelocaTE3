@@ -93,6 +93,11 @@ At n = 30 (e = 0.02): k <= 1 -> other, 2..9 -> somatic_insertion,
    1.5/3/6 alt reads (10% mostly below min support 2).
 6. **Filters** unchanged; filtered sites are genotyped; `lr-export` writes
    PASS sites only.
+   *Amended 2026-12-09 (L7):* sites whose call `lr-call` filtered (placement
+   `skipped`) are no longer genotyped; each keeps one row with class
+   `not_genotyped` and zero counts. Sites placed and then filtered by
+   `lr-place` (`duplicate`, `ref_te_boundary`) are still genotyped.
+   `results/` is unchanged (`plans/2026-12-09-long-read-l7-design.md`).
 
 ## Export mapping (PASS sites)
 

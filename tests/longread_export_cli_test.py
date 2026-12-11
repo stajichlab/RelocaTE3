@@ -25,6 +25,7 @@ from RelocaTE3.longread.model import (
 from RelocaTE3.longread.tables import write_genotypes, write_ref_absences
 from tests.longread_export_test import (
     HET, HET_CHAR, HET_NONREF, HOM, HOM_CHAR, HOM_NONREF, _char_fam, _fam, _gt,
+    _not_genotyped,
 )  # fmt: skip
 
 SAMPLE = "S1"
@@ -181,6 +182,23 @@ def test_golden_files(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         "lr-export", "ok", "4", "3")  # fmt: skip
     assert ("exported by genotype: homozygous 1, heterozygous 1, "
             "somatic_insertion 1") in caplog.text  # fmt: skip
+
+
+def test_not_genotyped_rows_write_identical_files(tmp_path: Path) -> None:
+    # L7: sites lr-place skipped are in the genotypes table as
+    # not_genotyped; lr-export exports PASS sites only, so every file is
+    # byte-identical to an export without those rows.
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    rc, plain = _export(tmp_path / "a", [SOMATIC, LOW, HET, HOM])
+    assert rc == 0
+    rows = [_not_genotyped(50), SOMATIC, LOW, _not_genotyped(300000), HET, HOM]
+    rc, mixed = _export(tmp_path / "b", rows)
+    assert rc == 0
+    for name in OUTPUTS:
+        assert (mixed / name).read_bytes() == (plain / name).read_bytes(), name
+    row = _timing(mixed)[0]
+    assert (row["records_in"], row["records_out"]) == ("6", "3")
 
 
 def test_te_name_names_the_files(tmp_path: Path) -> None:
@@ -622,6 +640,22 @@ def test_ref_absence_golden_sorted_by_name(tmp_path: Path) -> None:
         [*OUTPUTS, ABSENCE_FILE, "timing.tsv"])  # fmt: skip
     # The insertion files are unchanged.
     assert _lines(out / f"{STEM}.txt") == [HOM_NONREF]
+
+
+def test_ref_absence_not_genotyped_unannotated_row_changes_nothing(
+    tmp_path: Path) -> None:  # fmt: skip
+    # L7: lr-absence writes unannotated rows with 0 alt/ref reads and AF
+    # (not genotyped); export never writes unannotated rows, so the file is
+    # the same as with the old genotyped row.
+    rows = [*ABSENCES[:-1], dataclasses.replace(
+        ABSENCES[-1], alt_reads=0, ref_reads=0, allele_fraction=0.0,
+        af_low=0.0, af_high=0.0)]  # fmt: skip
+    path = tmp_path / f"{SAMPLE}.ref_absence.tsv.gz"
+    write_ref_absences(path, rows, read_type=ReadType.HIFI, reference_id="ref",
+                       annotation="rm.out", annotation_sha256="0" * 64)  # fmt: skip
+    rc, out = _export(tmp_path, [HOM], "--ref-absence", str(path))
+    assert rc == 0
+    assert _lines(out / ABSENCE_FILE) == [ABSENCE_HEADER, *ABSENCE_CHR1, *ABSENCE_CHR3]
 
 
 def test_ref_absence_sorted_by_genome_order(tmp_path: Path) -> None:

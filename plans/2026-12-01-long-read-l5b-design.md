@@ -66,7 +66,8 @@ New `longread/absence.py`, `RefAbsence` model, `lr-ref-absence` table,
 3. **Matching:** annotated copies (all families by default); a cluster
    matches a copy at >= 80% reciprocal overlap (best overlap, then smaller
    id). Unmatched clusters are written as `unannotated_deletion`, never
-   absences. Overlapping copies are matched independently (one deletion
+   absences. *Amended 2026-12-09 (L7):* they are no longer genotyped (zero
+   counts; schema line `unannotated_genotyped=no`). Overlapping copies are matched independently (one deletion
    removing both matches both). Several clusters matching one copy are
    merged into one row before genotyping (read union; span of the cluster
    with the most reads).

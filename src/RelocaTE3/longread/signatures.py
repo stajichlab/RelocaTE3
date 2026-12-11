@@ -20,9 +20,16 @@ record and ``(L - lh - b, L - lh - a)`` on a reverse one (``L`` the read
 length, ``lh`` the left hard clip).
 
 ``signature_id`` is ``{read_id}:{kind}:{query_start}-{query_end}`` followed
-by ``@{reference_id}:{sequence_id}:{position}{strand}``. The anchor makes ids
-unique per read even when two alignments of one read cover the same read
-interval, and the id never depends on record order.
+by ``@{reference_id}:{sequence_id}:{position}{strand}``; it never depends on
+record order. The anchor separates two alignments of one read that cover the
+same read interval at different loci, but not two overlapping alignments
+(e.g. two supplementaries) that place the same event at the same locus: those
+give the same id for the same read evidence. :func:`collect_signatures`
+therefore yields each id once, keeping the first signature in input order and
+counting later ones as ``duplicate_signatures`` (one read is never counted
+twice at one site). The set of ids yielded does not depend on record order;
+the kept copy's MAPQ and flanks are those of the first record in input order
+(for a coordinate-sorted BAM, the alignment with the lowest reference start).
 """
 
 from __future__ import annotations
@@ -35,7 +42,10 @@ from RelocaTE3.longread.model import (
 )  # fmt: skip
 from RelocaTE3.longread.reference import reverse_complement
 
-STATS_KEYS = ("ins", "split_ins", "clip", "buffered_reads", "split_ins_no_sequence")
+STATS_KEYS = (
+    "ins", "split_ins", "clip", "buffered_reads", "split_ins_no_sequence",
+    "duplicate_signatures",
+)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -334,27 +344,46 @@ def collect_signatures(
     ``read_length`` bases. SPLIT_INS
     signatures follow at the end of the stream, reads in sorted id order.
 
+    Each ``signature_id`` is yielded once. Overlapping alignments of one read
+    can place the same event at the same locus and so give the same id; the
+    first one in stream order is kept and later ones are dropped and counted.
+    Records of one read can be far apart in a coordinate-sorted file, so the
+    check uses the ids of the whole stream.
+
     Args:
         placements: Placement records, in any order.
         params: Extraction thresholds.
-        stats: If given, counts ``ins``, ``split_ins``, ``clip``,
-            ``buffered_reads`` and ``split_ins_no_sequence`` (SPLIT_INS
-            emitted without a read sequence) are added.
+        stats: If given, counts ``ins``, ``split_ins``, ``clip`` (signatures
+            yielded), ``buffered_reads``, ``split_ins_no_sequence``
+            (SPLIT_INS emitted without a read sequence) and
+            ``duplicate_signatures`` (dropped repeats of an id) are added.
 
     Yields:
-        Signatures; the set yielded does not depend on record order.
+        Signatures with unique ids; the set of ids yielded does not depend on
+        record order. A repeated id keeps the first record's MAPQ and flanks.
     """
     counts = dict.fromkeys(STATS_KEYS, 0)
     buffered: dict[str, list[PlacementRecord]] = {}
     full_seq: dict[str, str] = {}
+    seen: set[str] = set()
+
+    def first(sig: Signature) -> bool:
+        if sig.signature_id in seen:
+            counts["duplicate_signatures"] += 1
+            return False
+        seen.add(sig.signature_id)
+        return True
+
     try:
         for rec in placements:
             for sig in ins_signatures(rec, params):
-                counts["ins"] += 1
-                yield sig
+                if first(sig):
+                    counts["ins"] += 1
+                    yield sig
             for sig in clip_signatures(rec, params):
-                counts["clip"] += 1
-                yield sig
+                if first(sig):
+                    counts["clip"] += 1
+                    yield sig
             if not rec.has_supplementary:
                 continue
             buffered.setdefault(rec.read_id, []).append(
@@ -375,6 +404,8 @@ def collect_signatures(
         for read_id in sorted(buffered):
             read_seq = full_seq.get(read_id)
             for sig in split_ins_signatures(buffered[read_id], read_seq, params):
+                if not first(sig):
+                    continue
                 counts["split_ins"] += 1
                 if read_seq is None:
                     counts["split_ins_no_sequence"] += 1

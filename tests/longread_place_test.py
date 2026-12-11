@@ -598,7 +598,7 @@ ZERO_STATS = {"calls": 0, "consensus": 0, "single_read": 0, "unplaced": 0,
               "junction_unaligned": 0, "junction_inconsistent": 0,
               "te_unannotated": 0, "tsd_ambiguous": 0, "composite_split": 0,
               "nested": 0, "duplicate": 0, "one_sided": 0,
-              "clip_family_mismatch": 0}  # fmt: skip
+              "clip_family_mismatch": 0, "skipped": 0}  # fmt: skip
 TSD5 = 5
 MERGE = 50  # merge window passed to place_calls (HiFi / ONT-HQ cluster window)
 
@@ -749,6 +749,97 @@ def test_place_calls_ids_order_and_missing(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="'s9'"):
         _run(w, [_call("a", ["k1"], 5)], [Cluster("k1", Locus("ref", "Chr3", 5, 5, "+"),
              1, 1, 0, 0, 0, (5,), ("s9",))], [])  # fmt: skip
+
+
+def _filtered(call: Call, *filters: FilterReason) -> Call:
+    return replace(call, filters=tuple(filters))
+
+
+def test_place_calls_skips_filtered_calls(tmp_path: Path,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    # L7: a call lr-call filtered is not placed: no consensus, no minimap2,
+    # and its clusters/signatures need not be given.
+    def no_consensus(*a, **k):
+        raise AssertionError("consensus built for a skipped call")
+
+    monkeypatch.setattr(place_mod, "consensus", no_consensus)
+    gfa, lib = tmp_path / "g.fa", tmp_path / "te.fa"
+    gfa.write_text(">Chr3\nACGT\n")
+    lib.write_text(">synTE\nACGT\n")
+    calls = [
+        _call("p", [], 500),
+        _filtered(_call("f1", ["k_missing"], 500), FilterReason.LOW_SUPPORT),
+        _filtered(_call("f2", ["k_missing2"], 2010, tier=CallTier.CLIP_ONLY,
+                        family=NO_HIT),
+                  FilterReason.NO_TE_HIT, FilterReason.LOW_SUPPORT),
+        _filtered(_call("f3", ["k1"], 1990, tier=CallTier.CLIP_ONLY,
+                        family="Gypsy1"), FilterReason.FEW_TE_READS),
+    ]  # fmt: skip
+    # k1 exists but names a missing signature: still fine for a skipped call.
+    clusters = {"k1": Cluster("k1", Locus("ref", "Chr3", 1990, 1990, "+"), 1, 0, 0,
+                              0, 1, (), ("s_missing",))}  # fmt: skip
+    stats: dict[str, int] = {}
+    sites = place_calls(calls, clusters, {}, gfa, lib, engine="spoa", threads=1,
+                        workdir=tmp_path, merge_window=MERGE, stats=stats,
+                        ref_copies=[COPY])  # fmt: skip
+    by_call = {s.call.call_id: s for s in sites}
+    assert by_call["p"].placement is Placement.UNPLACED
+    for cid, call in (("f1", calls[1]), ("f2", calls[2])):
+        s = by_call[cid]
+        assert (s.placement, s.breakpoint, s.tsd, s.consensus_length,
+                s.insert_length, s.split_from, s.te_sequence, s.call) == (
+            Placement.SKIPPED, call.locus.start, "", 0, 0, "", "", call)  # fmt: skip
+    assert by_call["f1"].families == ("synTE",)
+    assert by_call["f2"].families == ()
+    # Rule 19 still applies to a skipped clip-only site: it is placement-
+    # independent (tier, call position, family); COPY is Gypsy1 [1000, 2000).
+    assert by_call["f3"].placement is Placement.SKIPPED
+    assert by_call["f3"].call.filters == (FilterReason.FEW_TE_READS,
+                                          FilterReason.REF_TE_BOUNDARY)  # fmt: skip
+    # Skipped sites take part in site_id numbering (by call_id at one position).
+    assert [(s.site_id, s.call.call_id) for s in sites] == [
+        ("ref:Chr3:500", "f1"), ("ref:Chr3:500.1", "p"),
+        ("ref:Chr3:1990", "f3"), ("ref:Chr3:2010", "f2"),
+    ]  # fmt: skip
+    assert stats == {**ZERO_STATS, "calls": 4, "unplaced": 1, "skipped": 3}
+    assert stats["calls"] == sum(stats[k] for k in (
+        "consensus", "single_read", "one_sided", "unplaced", "skipped"))  # fmt: skip
+    out = tmp_path / "ins.fa"
+    assert write_insert_fasta(out, sites) == 0
+    assert out.read_text() == ""
+
+
+@needs_minimap2
+def test_place_calls_skipped_call_leaves_pass_sites_unchanged(
+    world: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = random.Random(5)
+    sigs = [_read_sig(world, f"s{i}", f"r{i}", rng) for i in range(4)]
+    other = [_read_sig(world, f"t{i}", f"u{i}", rng) for i in range(4)]
+    clusters = [_cluster("k1", sigs, GP - 7), _cluster("k2", other, GP - 7)]
+    passed = _call("ref:Chr3:9993", ["k1"], GP - 7)
+    # Before L7 this filtered call had its own consensus (it would place at GP).
+    filt = _filtered(_call("ref:Chr3:9993.f", ["k2"], GP - 7),
+                     FilterReason.LOW_TE_FRACTION)  # fmt: skip
+    groups: list[int] = []
+    real = place_mod.consensus
+
+    def counting(segs, engine):
+        groups.append(len(segs))
+        return real(segs, engine)
+
+    monkeypatch.setattr(place_mod, "consensus", counting)
+    alone = _run(world, [passed], clusters, sigs + other)
+    assert len(groups) == 1
+    stats: dict[str, int] = {}
+    both = _run(world, [passed, filt], clusters, sigs + other, stats)
+    assert len(groups) == 2  # one more consensus: the passed call's only
+    (p,) = [s for s in both if s.call.passed]
+    (f,) = [s for s in both if not s.call.passed]
+    assert p == alone[0]
+    assert p.placement is Placement.CONSENSUS and p.breakpoint == GP
+    assert (f.placement, f.breakpoint, f.te_sequence) == (Placement.SKIPPED, GP - 7, "")
+    assert stats == {**ZERO_STATS, "calls": 2, "consensus": 1, "skipped": 1}
 
 
 def test_families_in_order_merges_consecutive_runs() -> None:

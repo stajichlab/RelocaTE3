@@ -158,7 +158,7 @@ def test_placement_text_form_is_the_value():
     from RelocaTE3.longread.model import Placement
 
     assert [p.value for p in Placement] == [
-        "consensus", "single_read", "unplaced", "one_sided"]  # fmt: skip
+        "consensus", "single_read", "unplaced", "one_sided", "skipped"]  # fmt: skip
     for member in Placement:
         assert str(member) == f"{member}" == member.value
 
@@ -202,7 +202,86 @@ def test_genotypes_tuple_lists_the_classes():
     from RelocaTE3.longread.model import GENOTYPES
 
     assert GENOTYPES == ("homozygous", "heterozygous", "somatic_insertion",
-                         "other")  # fmt: skip
+                         "other", "not_genotyped")  # fmt: skip
+
+
+def _skipped_site():
+    from RelocaTE3.longread.model import Placement
+
+    call = dataclasses.replace(_site_call(), filters=(FilterReason.LOW_SUPPORT,))
+    return _site(call=call, breakpoint=100, tsd="", placement=Placement.SKIPPED,
+                 consensus_length=0, insert_length=0, te_sequence="")  # fmt: skip
+
+
+@pytest.mark.parametrize("filters", [
+    (),
+    (FilterReason.DUPLICATE,),
+    (FilterReason.REF_TE_BOUNDARY,),
+    (FilterReason.DUPLICATE, FilterReason.REF_TE_BOUNDARY),
+])  # fmt: skip
+def test_skipped_site_needs_a_call_lr_call_filtered(filters):
+    # L7: lr-place skips exactly the calls lr-call filtered, so a skipped
+    # site whose call passed lr-call (no filter, or only lr-place's
+    # duplicate / ref_te_boundary) is corrupt and refused.
+    from RelocaTE3.longread.model import Placement
+
+    call = dataclasses.replace(_site_call(), filters=filters)
+    with pytest.raises(ValueError, match="skipped"):
+        _site(call=call, breakpoint=100, tsd="", placement=Placement.SKIPPED,
+              consensus_length=0, insert_length=0, te_sequence="")  # fmt: skip
+
+
+def test_skipped_site_with_lr_call_and_place_filters_is_fine():
+    # Rule 19 (ref_te_boundary) can add to a skipped site's lr-call filters.
+    from RelocaTE3.longread.model import Placement
+
+    call = dataclasses.replace(_site_call(), filters=(
+        FilterReason.NO_TE_HIT, FilterReason.REF_TE_BOUNDARY))  # fmt: skip
+    site = _site(call=call, breakpoint=100, tsd="", placement=Placement.SKIPPED,
+                 consensus_length=0, insert_length=0, te_sequence="")  # fmt: skip
+    assert site.placement is Placement.SKIPPED
+
+
+def test_placed_site_may_carry_place_and_old_filters():
+    # Not enforced the other way: lr-place adds duplicate / ref_te_boundary
+    # to placed sites, and pre-L7 tables placed filtered calls too.
+    call = dataclasses.replace(_site_call(), filters=(FilterReason.LOW_SUPPORT,))
+    assert _site(call=call).call.filters == (FilterReason.LOW_SUPPORT,)
+
+
+_NOT_GENOTYPED = dict(alt_reads=0, ref_reads=0, allele_fraction=0.0, af_low=0.0,
+                      af_high=0.0, genotype="not_genotyped", genotype_lr=0.0)  # fmt: skip
+
+
+def test_genotype_not_genotyped_for_a_skipped_site():
+    # L7: a site lr-place skipped is not genotyped; counts and fractions 0.
+    g = _genotype(site=_skipped_site(), **_NOT_GENOTYPED)
+    assert g.genotype == "not_genotyped"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"alt_reads": 1},
+        {"ref_reads": 2},
+        {"allele_fraction": 0.5, "af_high": 0.5},
+        {"af_high": 0.1},
+        {"genotype_lr": 1.0},
+    ],
+)
+def test_genotype_not_genotyped_needs_zero_counts(changes):
+    with pytest.raises(ValueError, match="not_genotyped"):
+        _genotype(site=_skipped_site(), **{**_NOT_GENOTYPED, **changes})
+
+
+def test_genotype_skipped_site_must_be_not_genotyped():
+    with pytest.raises(ValueError, match="skipped"):
+        _genotype(site=_skipped_site(), **{**_NOT_GENOTYPED, "genotype": "other"})
+
+
+def test_genotype_not_genotyped_needs_a_skipped_site():
+    with pytest.raises(ValueError, match="skipped"):
+        _genotype(**_NOT_GENOTYPED)
 
 
 def test_genotype_accepts_valid_fields_and_is_frozen():

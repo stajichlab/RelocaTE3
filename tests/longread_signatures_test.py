@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from RelocaTE3.longread.cluster import ClusterParams, cluster_signatures
 from RelocaTE3.longread.model import (
     ClipSide, Locus, PlacementRecord, ReadType, Signature, SignatureKind,
 )  # fmt: skip
@@ -440,7 +441,7 @@ def test_collect_split_takes_sequence_from_full_primary_forward() -> None:
     assert clip.clip_side is ClipSide.RIGHT
     assert (clip.query_start, clip.query_end) == (1000, 3000)
     assert stats == {"ins": 0, "split_ins": 1, "clip": 1, "buffered_reads": 1,
-                     "split_ins_no_sequence": 0}  # fmt: skip
+                     "split_ins_no_sequence": 0, "duplicate_signatures": 0}  # fmt: skip
 
 
 def test_collect_split_takes_sequence_from_full_primary_reverse() -> None:
@@ -508,7 +509,7 @@ def test_collect_deterministic_under_shuffle_and_round_trips(tmp_path: Path) -> 
     # ins_read: 1 INS; clip_read: 1 CLIP; forward split: 1 CLIP (A's right
     # clip) + 1 SPLIT_INS; reverse split: 1 CLIP (A's left clip) + 1 SPLIT_INS.
     assert stats0 == {"ins": 1, "split_ins": 2, "clip": 3, "buffered_reads": 2,
-                      "split_ins_no_sequence": 0}  # fmt: skip
+                      "split_ins_no_sequence": 0, "duplicate_signatures": 0}  # fmt: skip
     assert len(expected) == 6
     assert len(set(_ids(expected))) == len(expected)
     for seed in range(5):
@@ -676,3 +677,109 @@ def test_nearest_a_tie_reverse_prefers_smaller_start() -> None:
              sequence=None, strand="-", mapq=60)  # fmt: skip
     (s,) = split_ins_signatures([a_far, a_near, b], None, P)
     assert s.mapq == 20  # from a_near
+
+
+# --- duplicate ids from overlapping alignments of one read ---------------------
+#
+# Real ONT case: a 37 kb read had two reverse supplementary alignments over
+# the same region (27378S346M..68I..9346S at 8124947 and
+# 27622S102M..68I..9046S at 8125191). Both place the same 68 bp insertion at
+# the same read interval and the same reference position, so both give the
+# same INS signature_id; lr-cluster then refused the file.
+
+
+def _overlapping_supplementaries(
+    extra_ins: bool = False,
+) -> tuple[str, PlacementRecord, PlacementRecord]:
+    """Two reverse records of one read sharing one 68 bp CIGAR insertion.
+
+    Stored (reference-forward) layout, read length 5000, both soft-clipped:
+    rec1: 2000S 346M 68I 115M 2471S at 10000;
+    rec2: 2244S 102M 68I 315M 2271S at 10244 (insertion at 10346 in both).
+    With ``extra_ins``, rec2 also has a separate 70 bp insertion further on.
+    """
+    refwd = _seq(5000, 90)
+    shared = (10346, 2346, 2414)
+    rec1 = _rec("ont", qs=2471, qe=3000, start=10000, end=10461,
+                read_length=5000, sequence=refwd, strand="-",
+                insertions=(shared,), lc=2000, rc=2471, mapq=40, supp=True,
+                has_supp=True)  # fmt: skip
+    rec2_ins = (shared, (10600, 2600, 2670)) if extra_ins else (shared,)
+    rec2 = _rec("ont", qs=2271, qe=2756, start=10244, end=10661,
+                read_length=5000, sequence=refwd, strand="-",
+                insertions=rec2_ins, lc=2244, rc=2271, mapq=38, supp=True,
+                has_supp=True)  # fmt: skip
+    return refwd, rec1, rec2
+
+
+def test_overlapping_alignments_same_insertion_give_one_ins() -> None:
+    refwd, rec1, rec2 = _overlapping_supplementaries()
+    # Each record alone reports the insertion with the same id.
+    (i1,) = ins_signatures(rec1, P)
+    (i2,) = ins_signatures(rec2, P)
+    assert i1.signature_id == i2.signature_id
+    assert i1.signature_id == "ont:INS:2586-2654@msu7:Chr3:10346-"
+
+    stats: dict[str, int] = {}
+    sigs = list(collect_signatures([rec1, rec2], P, stats))
+    assert len(set(_ids(sigs))) == len(sigs)
+    (ins,) = [s for s in sigs if s.kind is SignatureKind.INS]
+    assert ins.sequence == refwd[2346:2414]
+    assert ins.mapq == 40  # the first record in input order is kept
+    assert stats["ins"] == 1
+    assert stats["clip"] == 4  # four distinct clip loci
+    assert stats["duplicate_signatures"] == 1
+
+    # The kept set of ids does not depend on record order.
+    back: dict[str, int] = {}
+    rev = list(collect_signatures([rec2, rec1], P, back))
+    assert sorted(_ids(rev)) == sorted(_ids(sigs))
+    assert back["duplicate_signatures"] == 1
+
+    # lr-cluster accepts the result (it refuses duplicate ids).
+    cluster_signatures(sigs, ClusterParams(window=50))
+
+
+def test_overlapping_alignments_distinct_insertions_both_kept() -> None:
+    _, rec1, rec2 = _overlapping_supplementaries(extra_ins=True)
+    stats: dict[str, int] = {}
+    sigs = list(collect_signatures([rec1, rec2], P, stats))
+    ins = sorted(s.locus.start for s in sigs if s.kind is SignatureKind.INS)
+    assert ins == [10346, 10600]
+    assert stats["ins"] == 2
+    assert stats["duplicate_signatures"] == 1
+
+
+def test_overlapping_alignments_same_left_clip_give_one_clip() -> None:
+    # Two forward records of one read start at the same base with the same
+    # 300 bp left clip and end at different places: same LEFT CLIP id.
+    read = _seq(2000, 91)
+    r1 = _rec("cl", qs=300, qe=900, start=5000, end=5600, read_length=2000,
+              sequence=read, lc=300, rc=1100, mapq=50, has_supp=True)  # fmt: skip
+    r2 = _rec("cl", qs=300, qe=1200, start=5000, end=5900, read_length=2000,
+              sequence=read, lc=300, rc=800, mapq=30, supp=True,
+              has_supp=True)  # fmt: skip
+    stats: dict[str, int] = {}
+    sigs = list(collect_signatures([r1, r2], P, stats))
+    clips = [s for s in sigs if s.kind is SignatureKind.CLIP]
+    left = [s for s in clips if s.clip_side is ClipSide.LEFT]
+    assert len(left) == 1 and left[0].mapq == 50
+    assert len(clips) == 3  # one LEFT, two distinct RIGHT
+    assert len(set(_ids(sigs))) == len(sigs)
+    assert stats["clip"] == 3
+    assert stats["duplicate_signatures"] == 1
+
+
+def test_duplicate_records_give_no_duplicate_ids_any_kind() -> None:
+    # The same split read listed twice (every record repeated): INS, CLIP and
+    # SPLIT_INS ids all repeat, and each is kept once.
+    recs = list(_forward_split()[4:])
+    stats0: dict[str, int] = {}
+    once = sorted(collect_signatures(recs, P, stats0), key=lambda s: s.signature_id)
+    stats: dict[str, int] = {}
+    twice = sorted(
+        collect_signatures(recs + recs, P, stats), key=lambda s: s.signature_id
+    )
+    assert twice == once
+    assert stats0["duplicate_signatures"] == 0
+    assert stats["duplicate_signatures"] == stats0["clip"] + stats0["ins"]

@@ -209,6 +209,18 @@ own alignment matrices). The sites do depend on the engine: abPOA and spoa
 can build different consensuses, so ``auto`` can give different results on
 machines with and without AVX2; the engine used is recorded in the
 ``lr-sites`` metadata, and a fixed engine gives reproducible runs.
+
+Filtered calls (L7, 2026-12-09): only calls lr-call passed are placed;
+every other call keeps one row as a ``skipped`` site (rule 7 onwards do
+not run for it). Their clusters and signatures are never read, so lr-place
+no longer requires them to be present: the integrity check that every
+call's clusters and every cluster's signatures exist now covers passed
+calls only (intended; lr-genotype likewise checks only the sites it
+genotypes). Known, pre-existing and unchanged: ties in rule 14 go to the
+smaller ``site_id`` in string order, so with 10 or more sites at one
+breakpoint ``...:bp.10`` sorts before ``...:bp.9``. It never mattered on
+the panels and changing it would change ``results/``; it is documented,
+not fixed.
 """
 
 from __future__ import annotations
@@ -968,10 +980,10 @@ def _junction_hits(paf: Path) -> dict[str, list[JunctionHit]]:
     return by_name
 
 
-def _unplaced(call: Call) -> Site:
+def _unplaced(call: Call, placement: Placement = Placement.UNPLACED) -> Site:
     families = (call.family,) if call.family != NO_HIT else ()
     return Site(site_id="", call=call, breakpoint=call.locus.start, tsd="",
-                placement=Placement.UNPLACED, consensus_length=0, insert_length=0,
+                placement=placement, consensus_length=0, insert_length=0,
                 families=families, split_from="", te_sequence="")  # fmt: skip
 
 
@@ -1118,7 +1130,17 @@ def place_calls(
     stats: dict[str, int] | None = None,
     ref_copies: Iterable[RefCopy] | None = None,
 ) -> list[Site]:
-    """Place every call at an exact breakpoint with its TSD (rules 7-19).
+    """Place every passed call at an exact breakpoint with its TSD (rules 7-19).
+
+    Only calls lr-call passed (no filters) are placed. Every other call
+    gets a :attr:`Placement.SKIPPED` site at the call's position (no TSD,
+    no consensus, no TE sequence, so no FASTA record; families from the
+    call; filters kept): its clusters and signatures are never read. lr-call
+    filters are final and only PASS rows reach ``results/``, so skipping
+    them changes no exported file. Skipped sites still take part in
+    ``site_id`` numbering, and rule 19 still checks them: it uses the
+    site's breakpoint and first family, which for a skipped site are the
+    call's position and family. Rule 14 ignores them as before.
 
     Temporary files live in a hidden directory under ``workdir`` that is
     removed on success and on failure. minimap2 runs only when at least one
@@ -1126,7 +1148,8 @@ def place_calls(
 
     Args:
         calls: Calls from ``call_clusters``, in any order.
-        clusters: Every cluster named by a call, by ``cluster_id``.
+        clusters: Every cluster named by a passed call, by ``cluster_id``
+            (others may be absent).
         signatures: Every signature named by those clusters, by
             ``signature_id``.
         genome: Genome FASTA (indexed, or indexable by pysam).
@@ -1138,8 +1161,8 @@ def place_calls(
         merge_window: Duplicate window (rule 14); the caller passes the
             read type's cluster window unless told otherwise.
         stats: If given, filled with ``calls``, ``consensus``,
-            ``single_read``, ``one_sided``, ``unplaced`` (these four sum to
-            ``calls``), ``junction_unaligned`` and
+            ``single_read``, ``one_sided``, ``unplaced``, ``skipped``
+            (calls lr-call filtered; these five sum to ``calls``), ``junction_unaligned`` and
             ``junction_inconsistent`` (calls with a consensus left
             unplaced, rules 9 and 18), ``te_unannotated`` and
             ``tsd_ambiguous`` and ``nested`` (placed sites, rules 10, 13
@@ -1158,8 +1181,8 @@ def place_calls(
     Raises:
         FileNotFoundError: If ``genome`` or ``te_library`` is not a file or
             ``workdir`` is not a directory.
-        ValueError: If a call names a missing cluster or a cluster a missing
-            signature, a ``call_id`` contains whitespace, ``threads`` is
+        ValueError: If a passed call names a missing cluster or a cluster a
+            missing signature, a ``call_id`` contains whitespace, ``threads`` is
             below 1 or ``merge_window`` is negative.
         RuntimeError: If minimap2 is not on PATH (checked only when needed)
             or exits non-zero (the message names the command and holds the
@@ -1186,6 +1209,8 @@ def place_calls(
             raise ValueError(
                 f"call_id {call.call_id!r} is empty or contains whitespace"
             )
+        if not call.passed:
+            continue
         sig_ids: list[str] = []
         for cid in call.cluster_ids:
             if cid not in clusters:
@@ -1257,14 +1282,16 @@ def place_calls(
               "junction_unaligned": 0, "junction_inconsistent": 0,
               "te_unannotated": 0, "tsd_ambiguous": 0, "composite_split": 0,
               "nested": 0, "duplicate": 0, "one_sided": 0,
-              "clip_family_mismatch": 0}  # fmt: skip
+              "clip_family_mismatch": 0, "skipped": 0}  # fmt: skip
     sites: list[Site] = []
     fasta = pysam.FastaFile(str(genome)) if needed else None
     try:
         for call in calls:
             placed: list[Site] = [_unplaced(call)]
             seq = cons.get(call.call_id)
-            if call.call_id in clip_cons:
+            if not call.passed:
+                placed = [_unplaced(call, Placement.SKIPPED)]
+            elif call.call_id in clip_cons:
                 placed = [_clip_site(call, clip_cons[call.call_id], junctions,
                                      te_hits, fasta, counts)]  # fmt: skip
             elif seq is not None:

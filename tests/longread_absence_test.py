@@ -560,7 +560,7 @@ def test_genotype_absences_classes(tmp_path):
         ("hom", 30, 0, "homozygous"),
         ("soma", 3, 27, "somatic_loss"),
         ("oth", 1, 29, "other"),
-        (".", 2, 5, "unannotated_deletion"),
+        (".", 0, 0, "unannotated_deletion"),  # L7: not genotyped
     ]
     het, hom, _, _, un = got
     assert (het.del_start, het.del_end, het.copy_start, het.copy_end) == (
@@ -571,9 +571,11 @@ def test_genotype_absences_classes(tmp_path):
     assert (un.family, un.name, un.strand, un.copy_start, un.copy_end) == (
         ".", ".", ".", 0, 0)  # fmt: skip
     assert (un.del_start, un.del_end, un.genotype_lr) == (14000, 14500, 0.0)
-    assert un.allele_fraction == pytest.approx(2 / 7)
+    assert (un.alt_reads_raw, un.n_cigar, un.n_split) == (2, 2, 0)
+    assert (un.allele_fraction, un.af_low, un.af_high) == (0.0, 0.0, 0.0)
     assert stats["homozygous"] == 1 and stats["unannotated_deletion"] == 1
     assert stats["absences"] == 5
+    assert (stats["genotyped"], stats["not_genotyped"]) == (4, 1)
     # A caller's stats dict is added to, not replaced.
     genotype_absences(matches, path, stats=stats)
     assert stats["absences"] == 10 and stats["homozygous"] == 2
@@ -664,8 +666,8 @@ def test_genotype_absences_long_copy_af_bias_documented(tmp_path):
 def test_genotype_absences_min_unannotated_support(tmp_path):
     # Unannotated cluster [14000, 14500) with 1 read is dropped at
     # min_unannotated_support 2 (no row, counted unannotated_dropped); one
-    # with 3 reads is kept and still gets its ref reads (5 crossing
-    # [13900, 14600)). A 1-read matched copy is never dropped.
+    # with 3 reads is kept, not genotyped (L7: 0 alt/ref reads, its 3 reads
+    # in alt_reads_raw). A 1-read matched copy is never dropped.
     path = tmp_path / "u.bam"
     with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
         for a in _crossing("u", 5, 13800, 900):
@@ -678,7 +680,8 @@ def test_genotype_absences_min_unannotated_support(tmp_path):
     got = genotype_absences([(one, None), copy_row, (three, None)], path,
                             min_unannotated_support=2, stats=stats)  # fmt: skip
     assert [(g.copy_id, g.alt_reads, g.ref_reads, g.genotype) for g in got] == [
-        ("c", 1, 0, "other"), (".", 3, 5, "unannotated_deletion")]  # fmt: skip
+        ("c", 1, 0, "other"), (".", 0, 0, "unannotated_deletion")]  # fmt: skip
+    assert got[1].alt_reads_raw == 3
     assert stats["unannotated_dropped"] == 1
     assert stats["absences"] == 2 and stats["unannotated_deletion"] == 1
     # Default 1: nothing dropped.
@@ -687,6 +690,59 @@ def test_genotype_absences_min_unannotated_support(tmp_path):
     assert stats["unannotated_dropped"] == 0
     with pytest.raises(ValueError, match="min_unannotated_support"):
         genotype_absences([], path, min_unannotated_support=0)
+
+
+def test_genotype_absences_does_not_genotype_unannotated_clusters(
+    tmp_path, monkeypatch, caplog):  # fmt: skip
+    # L7: an unannotated cluster (copy None) is never exported, so it is not
+    # genotyped: no BAM region is read for it (spy), its row keeps the
+    # cluster's evidence (alt_reads_raw, n_cigar, n_split, span) with 0
+    # alt/ref reads, AF 0.0 and genotype_lr 0.0; class unannotated_deletion
+    # is the marker. Matched copies are genotyped as before.
+    from RelocaTE3.longread import absence
+
+    path = tmp_path / "u.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        for a in _crossing("u", 5, 13800, 900):  # would be 5 ref reads
+            fh.write(a)
+    pysam.index(str(path))
+    seen = []
+    real = absence._ref_read_names
+
+    def spy(fh, lengths, sequence_id, start, end, **kw):
+        seen.append((sequence_id, start, end))
+        return real(fh, lengths, sequence_id, start, end, **kw)
+
+    monkeypatch.setattr(absence, "_ref_read_names", spy)
+    un = _cl(14000, 14500, reads=("y0", "y1", "y2"),
+             kinds=("cigar", "cigar", "split"))  # fmt: skip
+    copy_row = (_cl(1000, 2000, reads=("z",)), _copy("c", 1000, 2000))
+    stats: dict[str, int] = {}
+    caplog.set_level("INFO")
+    got = genotype_absences([(un, None), copy_row], path, stats=stats)
+    assert seen == [("Chr3", 1000, 2000)]
+    u, c = got
+    assert (u.copy_id, u.del_start, u.del_end, u.alt_reads, u.alt_reads_raw,
+            u.ref_reads, u.allele_fraction, u.af_low, u.af_high, u.genotype,
+            u.genotype_lr, u.n_cigar, u.n_split) == (
+        ".", 14000, 14500, 0, 3, 0, 0.0, 0.0, 0.0, "unannotated_deletion",
+        0.0, 2, 1)  # fmt: skip
+    assert (c.copy_id, c.alt_reads, c.ref_reads, c.genotype) == ("c", 1, 0, "other")
+    # depth_zero / low_depth / alt_ineligible count genotyped rows only.
+    assert (stats["genotyped"], stats["not_genotyped"], stats["absences"]) == (1, 1, 2)
+    assert (stats["depth_zero"], stats["low_depth"], stats["alt_ineligible"]) == (
+        0,
+        1,
+        0,
+    )
+    assert (
+        "genotyped 1 copy rows, 1 unannotated deletion rows not genotyped"
+        in caplog.text
+    )
+    # Only unannotated rows: the BAM is never read for a region.
+    seen.clear()
+    (u2,) = genotype_absences([(un, None)], path)
+    assert seen == [] and u2 == u
 
 
 def test_genotype_absences_cram_needs_reference(tmp_path):
@@ -762,6 +818,61 @@ def test_ref_absence_table_round_trip(tmp_path):
     )  # fmt: skip
     assert lines[2].split("\t")[12:17] == [
         "0.5000", "0.3315", "0.6685", "heterozygous", "4.5000"]  # fmt: skip
+
+
+def test_not_genotyped_unannotated_row_round_trips(tmp_path, monkeypatch):
+    # L7: the row genotype_absences writes for an unannotated cluster (0
+    # alt/ref reads and AF, evidence kept in alt_reads_raw/n_cigar/n_split)
+    # survives the lr-ref-absence table unchanged.
+    path = tmp_path / "u.bam"
+    with pysam.AlignmentFile(str(path), "wb", header=HEADER) as fh:
+        pass
+    pysam.index(str(path))
+    un = _cl(14000, 14500, reads=("y0", "y1", "y2"),
+             kinds=("cigar", "cigar", "split"))  # fmt: skip
+    rows = genotype_absences([(un, None)], path)
+    out = tmp_path / "s.ref_absence.tsv.gz"
+    write_ref_absences(out, rows, read_type=ReadType.HIFI, reference_id="ref",
+                       annotation="rice.out", annotation_sha256="ab" * 32)  # fmt: skip
+    _, back = read_ref_absences(out)
+    assert list(back) == rows
+    with gzip.open(out, "rt") as fh:
+        line = fh.read().splitlines()[2].split("\t")
+    assert line[9:] == ["0", "3", "0", "0.0000", "0.0000", "0.0000",
+                        "unannotated_deletion", "0.0000", "2", "1"]  # fmt: skip
+
+
+def test_unannotated_genotyped_metadata_written_and_read(tmp_path):
+    # L7: lr-absence no longer genotypes unannotated deletions, so their
+    # zero counts mean "not measured"; the schema line says so with
+    # unannotated_genotyped=no. A table without the key (written before L7,
+    # when they were genotyped) reads as "yes".
+    old = tmp_path / "old.tsv.gz"
+    write_ref_absences(old, iter(_absences()), read_type=ReadType.HIFI,
+                       reference_id="ref", annotation="rice.out",
+                       annotation_sha256="ab" * 32)  # fmt: skip
+    meta, rows = read_ref_absences(old)
+    assert meta["unannotated_genotyped"] == "yes"
+    assert list(rows) == _absences()
+    new = tmp_path / "new.tsv.gz"
+    write_ref_absences(new, iter(_absences()), read_type=ReadType.HIFI,
+                       reference_id="ref", annotation="rice.out",
+                       annotation_sha256="ab" * 32,
+                       extra_meta={"unannotated_genotyped": "no"})  # fmt: skip
+    meta, _ = read_ref_absences(new)
+    assert meta["unannotated_genotyped"] == "no"
+    with gzip.open(new, "rt") as fh:
+        assert "unannotated_genotyped=no" in fh.readline().rstrip("\n").split("\t")
+
+
+def test_unannotated_genotyped_metadata_must_be_yes_or_no(tmp_path):
+    path = tmp_path / "bad.tsv.gz"
+    write_ref_absences(path, iter(_absences()), read_type=ReadType.HIFI,
+                       reference_id="ref", annotation="rice.out",
+                       annotation_sha256="ab" * 32,
+                       extra_meta={"unannotated_genotyped": "false"})  # fmt: skip
+    with pytest.raises(ValueError, match="unannotated_genotyped"):
+        read_ref_absences(path)
 
 
 def test_read_ref_absences_requires_annotation_metadata(tmp_path):

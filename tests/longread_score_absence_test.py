@@ -126,6 +126,24 @@ def test_main_row(tmp_path):
     }  # fmt: skip
 
 
+def test_not_genotyped_unannotated_row_scores_the_same(tmp_path):
+    # L7: an unannotated row now has 0 alt/ref reads and AF (its reads in
+    # alt_reads_raw); it is still counted as unannotated and never called.
+    from dataclasses import replace
+
+    rows = [_absence(*r) for r in ABSENCES]
+    rows[-1] = replace(rows[-1], alt_reads=0, ref_reads=0, allele_fraction=0.0,
+                       af_low=0.0, af_high=0.0)  # fmt: skip
+    path = tmp_path / "ng.ref_absence.tsv.gz"
+    write_ref_absences(path, rows, read_type=ReadType.HIFI, reference_id="ref",
+                       annotation="annotation.gff3",
+                       annotation_sha256="0" * 64)  # fmt: skip
+    row = score_absence.score(_truth(tmp_path), path, _annotation(tmp_path),
+                              label="x")  # fmt: skip
+    assert row == _score(tmp_path, label="x")
+    assert row["unannotated"] == 1 and row["n_called"] == 5
+
+
 def test_include_somatic(tmp_path):
     row = _score(tmp_path, include_somatic=True)
     # TE4 somatic_loss is now called and matches TE4 (het), class wrong.

@@ -335,6 +335,40 @@ def test_sites_round_trip_and_metadata(tmp_path):
     assert list(rows) == [_blank_te(s) for s in _sites()]
 
 
+def test_skipped_site_round_trips(tmp_path):
+    # L7: a call filtered by lr-call keeps a row, placement "skipped".
+    call1, call2 = _calls()
+    site = Site("site9", call2, 5000, "", Placement.SKIPPED, 0, 0, (), "", "")
+    path = tmp_path / "sites.tsv.gz"
+    write_sites(path, [site], read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="abpoa")  # fmt: skip
+    _, rows = read_sites(path)
+    (back,) = list(rows)
+    assert back == site and back.placement is Placement.SKIPPED
+    assert str(Placement.SKIPPED) == "skipped"
+    with gzip.open(path, "rt") as fh:
+        assert "\tskipped\t" in fh.read().splitlines()[2]
+
+
+def test_skipped_site_whose_call_passed_is_refused_on_read(tmp_path):
+    # L7: lr-genotype reads sites with read_sites; a skipped site whose
+    # call passed lr-call (filter PASS) is corrupt and refused clearly.
+    _, call2 = _calls()
+    site = Site("site9", call2, 5000, "", Placement.SKIPPED, 0, 0, (), "", "")
+    path = tmp_path / "sites.tsv.gz"
+    write_sites(path, [site], read_type=ReadType.ONT, reference_id=REF,
+                consensus_engine="abpoa")  # fmt: skip
+    with gzip.open(path, "rt") as fh:
+        text = fh.read()
+    assert "\tno_te_hit,low_support\t" in text
+    bad = tmp_path / "bad.tsv.gz"
+    with gzip.open(bad, "wt") as fh:
+        fh.write(text.replace("\tno_te_hit,low_support\t", "\tPASS\t"))
+    _, rows = read_sites(bad)
+    with pytest.raises(ValueError, match="skipped"):
+        list(rows)
+
+
 def test_site_file_layout(tmp_path):
     path = tmp_path / "sites.tsv.gz"
     write_sites(path, _sites(), read_type=ReadType.ONT, reference_id=REF,
@@ -504,6 +538,23 @@ def test_genotype_file_layout(tmp_path):
     tail = lines[2].split("\t")[len(SITE_COLUMNS) :]
     assert tail == ["30", "0", "1.0000", "0.8865", "1.0000", "homozygous",
                     "12.3456"]  # fmt: skip
+
+
+def test_not_genotyped_row_round_trips(tmp_path):
+    # L7: a site lr-place skipped keeps a genotype row, class
+    # "not_genotyped", with 0 counts and 0.0000 fractions (not empty).
+    _, call2 = _calls()
+    site = Site("site9", call2, 5000, "", Placement.SKIPPED, 0, 0, (), "", "")
+    rows_in = [*_genotypes(), Genotype(site, 0, 0, 0.0, 0.0, 0.0, "not_genotyped", 0.0)]
+    path = tmp_path / "genotypes.tsv.gz"
+    assert write_genotypes(path, rows_in, read_type=ReadType.ONT, reference_id=REF,
+                           consensus_engine="abpoa") == 5  # fmt: skip
+    _, rows = read_genotypes(path)
+    back = list(rows)
+    assert back[-1] == rows_in[-1] and back[-1].site.placement is Placement.SKIPPED
+    with gzip.open(path, "rt") as fh:
+        tail = fh.read().splitlines()[-1].split("\t")[len(SITE_COLUMNS) :]
+    assert tail == ["0", "0", "0.0000", "0.0000", "0.0000", "not_genotyped", "0.0000"]
 
 
 def test_read_genotypes_rejects_sites_file(tmp_path):

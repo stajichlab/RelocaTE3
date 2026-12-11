@@ -78,7 +78,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from RelocaTE3.longread.model import GENOTYPES, CallTier, Genotype
+from RelocaTE3.longread.model import GENOTYPES, NOT_GENOTYPED, CallTier, Genotype
 from RelocaTE3.longread.tables import read_genotypes
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "longread_l4"))
@@ -92,9 +92,12 @@ COLUMNS = (
     "af_median_abs_err", "control_scored",
 )  # fmt: skip
 
+# Classes a scored (PASS) genotype can have: not_genotyped marks sites
+# lr-place skipped (filtered calls, L7), which are never scored.
+CALLED = tuple(g for g in GENOTYPES if g != NOT_GENOTYPED)
 PER_GROUP_COLUMNS = (
     "group", "n_truth", "tp", "recall",
-    *(f"called_{g}" for g in GENOTYPES),
+    *(f"called_{g}" for g in CALLED),
     "median_called_af", "median_expected_vaf", "median_abs_af_err",
 )  # fmt: skip
 CALIBRATION_COLUMNS = ("expected_vaf", "n", "mean_af", "median_af", "p10_af",
@@ -263,7 +266,7 @@ def score(
             vafs = [classes[i].expected_vaf for i, _ in pairs]
             rows.append((
                 grp, n_group[grp], len(pairs), _ratio(len(pairs), n_group[grp]),
-                *(called[g] for g in GENOTYPES), _median(afs), _median(vafs),
+                *(called[g] for g in CALLED), _median(afs), _median(vafs),
                 _median([abs(a - v) for a, v in zip(afs, vafs)]),
             ))  # fmt: skip
         _write_lines(per_group, PER_GROUP_COLUMNS, rows)

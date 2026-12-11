@@ -24,7 +24,9 @@ Each stage reads the previous stage's file and writes one file into
   one). The three tables must share read type and reference id; both
   outputs and their ``.partial`` files are checked for before any work.
   The FASTA is written first and the table last (it marks completion); a
-  failed table write removes the FASTA. With ``--ref-te-annotation``,
+  failed table write removes the FASTA. Calls lr-call filtered are not
+  placed (placement ``skipped``, one row each); only the clusters and
+  signatures of passed calls are loaded. With ``--ref-te-annotation``,
   sites of clip-only calls inside a same-family annotated copy or within
   the merge window of its start or end get the filter ``ref_te_boundary``
   (place.py rule 19, applied before dedup so a flagged site never wins
@@ -41,7 +43,10 @@ Each stage reads the previous stage's file and writes one file into
   Wilson interval, genotype class; the sites' consensus engine in the
   schema line). The three tables must share read type and reference id,
   and the BAM/CRAM's sidecar, if any, must match them. No calls file is
-  read: the sites table holds each call's cluster ids.
+  read: the sites table holds each call's cluster ids. Sites lr-place
+  skipped are not genotyped (class ``not_genotyped``, zero counts, one row
+  each; no BAM fetch); only the clusters and signatures of the other sites
+  are loaded.
 - ``lr-export``: genotypes -> the short-read per-sample files, named as
   the short-read path names them, ``<target>.<te-name>.all_nonref_insert``
   + ``.txt``, ``.gff``, the ``write_insertion_tiers`` tiers
@@ -87,7 +92,9 @@ Separate from the eight insertion stages:
   ``--min-unannotated-support`` (default: the read type's
   ``default_min_support``) are dropped before genotyping. The metadata
   records ``families`` (comma list or ``all``), ``family_map_sha256``
-  (``none`` without one) and ``include_non_te`` (``yes``/``no``).
+  (``none`` without one), ``include_non_te`` (``yes``/``no``) and
+  ``unannotated_genotyped=no`` (L7: unannotated deletion rows are not
+  genotyped; their counts are zeros, not measurements).
   The BAM/CRAM must have an index (``.bai``/``.csi``/``.crai``, found by
   :func:`~RelocaTE3.longread.align.find_index`), checked before the
   evidence pass.
@@ -135,8 +142,8 @@ from RelocaTE3.longread.genotype import (
     genotype_sites,
 )  # fmt: skip
 from RelocaTE3.longread.model import (
-    ABSENCE_GENOTYPES, GENOTYPES, NO_COPY, CallTier, FilterReason, Reference,
-    ReadType, TeHit,
+    ABSENCE_GENOTYPES, GENOTYPES, NO_COPY, CallTier, FilterReason, Placement,
+    Reference, ReadType, TeHit,
 )  # fmt: skip
 from RelocaTE3.longread.place import (
     place_calls, write_insert_fasta,
@@ -149,7 +156,8 @@ from RelocaTE3.longread.refte import (
 )  # fmt: skip
 from RelocaTE3.longread.signatures import SignatureParams, collect_signatures
 from RelocaTE3.longread.tables import (
-    read_calls, read_clusters, read_genotypes, read_ref_absences,
+    UNANNOTATED_GENOTYPED_KEY, read_calls, read_clusters, read_genotypes,
+    read_ref_absences,
     read_signatures, read_sites, read_te_hits,
     write_calls, write_clusters, write_genotypes, write_ref_absences,
     write_signatures, write_sites, write_te_hits,
@@ -391,6 +399,10 @@ def cmd_lr_signatures(args: argparse.Namespace) -> int:
         )
     log.info("placement stats: %s", placement_stats)
     log.info("signature stats: %s", signature_stats)
+    if signature_stats.get("duplicate_signatures"):
+        log.info("lr-signatures dropped %d duplicate signatures (same read, kind, "
+                 "read interval and locus from overlapping alignments)",
+                 signature_stats["duplicate_signatures"])  # fmt: skip
     log.info("lr-signatures wrote %s (%d signatures from %d placements)",
              out, counts.records_out, counts.records_in)  # fmt: skip
     return 0
@@ -630,11 +642,22 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
         if annotation is not None:
             copies, ref_meta = _read_ref_te(
                 annotation, args, include_non_te=args.include_non_te)  # fmt: skip
-        call_meta, calls = read_calls(call_path)
-        clu_meta, clusters = read_clusters(clu_path)
-        sig_meta, signatures = read_signatures(sig_path)
+        call_meta, call_iter = read_calls(call_path)
+        clu_meta, cluster_iter = read_clusters(clu_path)
+        sig_meta, signature_iter = read_signatures(sig_path)
         _check_same_origin([(call_path, call_meta), (clu_path, clu_meta),
                             (sig_path, sig_meta)])  # fmt: skip
+        calls = list(_counted(call_iter, counts))
+        # Only calls lr-call passed are placed (the rest are skipped): keep
+        # only their clusters, and only those clusters' signatures.
+        n_place = sum(c.passed for c in calls)
+        log.info("lr-place: %d calls to place, %d skipped (filtered by lr-call)",
+                 n_place, len(calls) - n_place)  # fmt: skip
+        wanted = {cid for c in calls if c.passed for cid in c.cluster_ids}
+        clusters = {c.cluster_id: c for c in cluster_iter if c.cluster_id in wanted}
+        wanted_sigs = {sid for c in clusters.values() for sid in c.signature_ids}
+        signatures = {s.signature_id: s for s in signature_iter
+                      if s.signature_id in wanted_sigs}  # fmt: skip
         read_type = _read_type_of(call_meta, call_path)
         window = args.merge_window
         if window is None:
@@ -646,8 +669,7 @@ def cmd_lr_place(args: argparse.Namespace) -> int:
         log.info("consensus engine: %s (requested %s)", engine,
                  args.consensus_engine)  # fmt: skip
         sites = place_calls(
-            _counted(calls, counts), {c.cluster_id: c for c in clusters},
-            {s.signature_id: s for s in signatures}, genome, library,
+            calls, clusters, signatures, genome, library,
             engine=engine, threads=args.threads, workdir=outdir,
             merge_window=window, stats=stats, ref_copies=copies,
         )  # fmt: skip
@@ -709,9 +731,13 @@ def cmd_lr_genotype(args: argparse.Namespace) -> int:
                  "min_depth=%d", args.min_mapq, args.error_rate,
                  args.somatic_af, args.min_depth)  # fmt: skip
         sites = list(_counted(site_iter, counts))
-        # Keep only what the sites need: their clusters, and a read id (not
+        # Sites lr-place skipped are not genotyped (class not_genotyped).
+        # Keep only what the others need: their clusters, and a read id (not
         # the whole signature, with its sequences) per member signature.
-        wanted = {cid for s in sites for cid in s.call.cluster_ids}
+        todo = [s for s in sites if s.placement != Placement.SKIPPED]
+        log.info("lr-genotype: %d sites to genotype, %d skipped (not placed)",
+                 len(todo), len(sites) - len(todo))  # fmt: skip
+        wanted = {cid for s in todo for cid in s.call.cluster_ids}
         clusters = {c.cluster_id: c for c in cluster_iter if c.cluster_id in wanted}
         wanted_sigs = {sid for c in clusters.values() for sid in c.signature_ids}
         signature_reads = {s.signature_id: s.read_id for s in signature_iter
@@ -1114,6 +1140,9 @@ def cmd_lr_absence(args: argparse.Namespace) -> int:
                 "families": ",".join(sorted(families)) if families else "all",
                 "family_map_sha256": map_sha,
                 "include_non_te": "yes" if args.include_non_te else "no",
+                # L7: unannotated deletions keep a row with zero counts but
+                # are not genotyped (genotype_absences); say so in the file.
+                UNANNOTATED_GENOTYPED_KEY: "no",
             },
         )  # fmt: skip
     by_class = Counter(r.genotype for r in rows)
@@ -1503,7 +1532,8 @@ def register_longread_commands(subparsers: argparse._SubParsersAction) -> None:
          "Count each site's alt reads (its call's reads) and ref reads "
          "(alignments crossing the empty site), and write the allele "
          "fraction, its 95% Wilson interval and the genotype class "
-         "(homozygous, heterozygous, somatic_insertion, other) to "
+         "(homozygous, heterozygous, somatic_insertion, other; "
+         "not_genotyped for sites lr-place skipped) to "
          "<outdir>/<sample>.genotypes.tsv.gz. The sites, clusters and "
          "signatures must share read type and reference id. Appends a row to "
          "<outdir>/timing.tsv."),

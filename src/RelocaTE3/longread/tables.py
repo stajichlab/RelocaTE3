@@ -18,17 +18,23 @@ metadata ``consensus_engine``) and ``lr-genotypes`` (the site columns, then
 ``consensus_engine``) and ``lr-ref-absence`` (reference TE copies missing
 from the reads, :class:`RefAbsence` fields in order; an unannotated
 deletion has ``.`` copy fields and 0 copy coordinates; metadata
-``annotation`` and ``annotation_sha256``).
+``annotation`` and ``annotation_sha256``, and from L7 on
+``unannotated_genotyped=no``: unannotated deletions are not genotyped, so
+their ``alt_reads``, ``ref_reads``, allele fraction, interval and
+``genotype_lr`` are zeros meaning "not measured". A table without the key
+was written before L7, when they were genotyped; the reader reports it as
+``yes``).
 
 ``lr-sites`` columns after the call's: ``breakpoint`` (0-based insertion
 point; TSD = reference[breakpoint - tsd_length : breakpoint]; for a
 right-only ``one_sided`` site it is the start of the right flank, i.e. the
-TSD start, not the insertion point; for ``unplaced`` the call position),
+TSD start, not the insertion point; for ``unplaced`` and ``skipped`` (a
+call lr-call filtered, not placed) the call position),
 ``tsd``, ``tsd_length``, ``placement``, ``consensus_length`` (length of
 the consensus used; for a clip-only site the left side's, else the
 right's), ``insert_length`` (length of the TE span in the consensus, 0
-without one; for a split part its own span; 0 for clip-only and
-``unplaced`` sites), ``families`` and ``split_from`` (the call a
+without one; for a split part its own span; 0 for clip-only,
+``unplaced`` and ``skipped`` sites), ``families`` and ``split_from`` (the call a
 composite insert was split from). The ``filter`` column is the call's
 filters plus ``DUPLICATE`` and ``REF_TE_BOUNDARY`` from lr-place, so parts
 of one split call may carry different filters.
@@ -61,6 +67,9 @@ CALL_SCHEMA = "lr-calls"
 SITE_SCHEMA = "lr-sites"
 GENOTYPE_SCHEMA = "lr-genotypes"
 REF_ABSENCE_SCHEMA = "lr-ref-absence"
+# lr-ref-absence metadata: whether unannotated deletion rows were genotyped
+# ("no" from L7 on; absent, read as "yes", before).
+UNANNOTATED_GENOTYPED_KEY = "unannotated_genotyped"
 VERSION = 1
 _MAGIC = "#relocate3:"
 _META_KEYS = ("read_type", "reference_id")
@@ -830,7 +839,7 @@ def write_ref_absences(
             schema line.
         extra_meta: Further ``key=value`` pairs for the schema line (e.g.
             lr-absence's ``families``, ``family_map_sha256``,
-            ``include_non_te``).
+            ``include_non_te``, ``unannotated_genotyped``).
 
     Returns:
         Number of rows written.
@@ -861,15 +870,26 @@ def read_ref_absences(
 
     Returns:
         The metadata (``schema``, ``version``, ``read_type``,
-        ``reference_id``, ``annotation``, ``annotation_sha256``) and an
-        iterator over the absences.
+        ``reference_id``, ``annotation``, ``annotation_sha256``,
+        ``unannotated_genotyped`` and any other recorded keys) and an
+        iterator over the absences. ``unannotated_genotyped`` is ``"no"``
+        when the unannotated deletion rows were not genotyped (lr-absence
+        from L7 on: their counts are zeros, not measurements) and ``"yes"``
+        when the file does not record it (written before L7).
 
     Raises:
-        ValueError: On a wrong schema, unknown version, changed header or
-            missing ``annotation``/``annotation_sha256``; the iterator
-            raises it, naming the line, on a row with the wrong field count
-            or a bad value (including one :class:`RefAbsence` rejects).
+        ValueError: On a wrong schema, unknown version, changed header,
+            missing ``annotation``/``annotation_sha256`` or an
+            ``unannotated_genotyped`` other than ``yes``/``no``; the
+            iterator raises it, naming the line, on a row with the wrong
+            field count or a bad value (including one :class:`RefAbsence`
+            rejects).
     """
-    return _read_table(path, REF_ABSENCE_SCHEMA, REF_ABSENCE_COLUMNS,
-                       _ref_absence_from,
-                       ("annotation", "annotation_sha256"))  # fmt: skip
+    meta, rows = _read_table(path, REF_ABSENCE_SCHEMA, REF_ABSENCE_COLUMNS,
+                             _ref_absence_from,
+                             ("annotation", "annotation_sha256"))  # fmt: skip
+    value = meta.setdefault(UNANNOTATED_GENOTYPED_KEY, "yes")
+    if value not in ("yes", "no"):
+        raise ValueError(f"{path}: {UNANNOTATED_GENOTYPED_KEY} must be yes or "
+                         f"no, got {value!r}")  # fmt: skip
+    return meta, rows

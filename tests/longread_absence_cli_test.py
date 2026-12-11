@@ -255,9 +255,14 @@ def test_lr_absence_min_unannotated_support(
     assert main(_args(tmp_path, bam, bed, *extra)) == 0
     _, rows = _rows(tmp_path)
     if kept:
-        assert [(r.copy_id, r.alt_reads, r.ref_reads, r.genotype)
-                for r in rows] == [(".", n, 0, "unannotated_deletion")]  # fmt: skip
+        # L7: not genotyped (0 alt/ref reads), the reads in alt_reads_raw.
+        assert [(r.copy_id, r.alt_reads, r.alt_reads_raw, r.ref_reads,
+                 r.genotype) for r in rows] == [
+            (".", 0, n, 0, "unannotated_deletion")]  # fmt: skip
         assert "'unannotated_dropped': 0" in caplog.text
+        assert (
+            "genotyped 0 copy rows, 1 unannotated deletion rows not genotyped"
+        ) in caplog.text
     else:
         assert rows == []
         assert "'unannotated_dropped': 1" in caplog.text
@@ -270,6 +275,8 @@ def test_lr_absence_records_family_options_in_metadata(tmp_path: Path) -> None:
     meta, _ = _rows(tmp_path)
     assert (meta["families"], meta["family_map_sha256"],
             meta["include_non_te"]) == ("all", "none", "no")  # fmt: skip
+    # L7: unannotated deletions are not genotyped (zero counts, not measured).
+    assert meta["unannotated_genotyped"] == "no"
     fmap = tmp_path / "fam.tsv"
     fmap.write_text("Gypsy1\tGYPSY\nCopia1\tCOPIA\n")
     out2 = tmp_path / "two"
@@ -504,5 +511,7 @@ def test_e2e_unannotated_deletion(tmp_path: Path) -> None:
     _, rows = _e2e(tmp_path, FREE, n_alt=10, n_ref=0)
     (row,) = rows
     assert (row.copy_id, row.genotype) == (".", "unannotated_deletion")
-    assert row.alt_reads >= 8
+    # L7: not genotyped; the deletion's reads are in alt_reads_raw.
+    assert (row.alt_reads, row.ref_reads, row.allele_fraction) == (0, 0, 0.0)
+    assert row.alt_reads_raw >= 8
     assert abs(row.del_start - FREE[0]) <= 10 and abs(row.del_end - FREE[1]) <= 10
