@@ -465,11 +465,17 @@ def call_clusters(
                 if sid not in table:
                     raise ValueError(f"cluster {c.cluster_id!r}: signature "
                                      f"{sid!r} missing from {name}")  # fmt: skip
-    made = [
-        (_make_call(g, facts, te, params),
-         frozenset(facts[sid].read_id for c in g for sid in c.signature_ids))
-        for g in _group_clusters(clusters, facts, te, params.merge_window)
-    ]  # fmt: skip
+    # Read sets only for PASS calls (rule 10 looks at no other call): on a
+    # real genome nearly all ~460k calls are filtered.
+    made = []
+    for g in _group_clusters(clusters, facts, te, params.merge_window):
+        call = _make_call(g, facts, te, params)
+        call_reads: frozenset[str] = frozenset()
+        if call.passed and params.shared_read_window:
+            call_reads = frozenset(
+                facts[sid].read_id for c in g for sid in c.signature_ids
+            )
+        made.append((call, call_reads))
     made.sort(key=lambda m: (*m[0].locus.key, m[0].locus.start, m[0].cluster_ids[0]))
     out: list[Call] = []
     reads: dict[str, frozenset[str]] = {}

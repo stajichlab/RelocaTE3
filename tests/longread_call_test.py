@@ -769,6 +769,20 @@ def test_partly_shared_ghost_keeps_enough_own_reads() -> None:
                                   "ref:Chr7:1000": SHARED}  # fmt: skip
 
 
+def test_call_keeping_pass_claims_its_shared_reads_too() -> None:
+    # Rule 10: a call that loses some reads but keeps min_support claims ALL
+    # its reads, shared ones included. Chr5:1000 (two-sided) loses r0 to
+    # Chr3:1000 but keeps b1..b3 and passes, so it claims r0 as well;
+    # Chr3:5000 (one-sided) is near Chr3:1000 (whose claim does not count)
+    # but far from Chr5:1000, so r0 is taken and it falls below support.
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    _clip_call(w, 1000, ["r0", "b1", "b2", "b3"], seq="Chr5", two_sided=True)
+    _clip_call(w, 5000, ["r0", "c1", "c2"])
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr5:1000": (),
+                                  "ref:Chr3:5000": SHARED}  # fmt: skip
+
+
 @pytest.mark.parametrize(("pos", "shared"), [(51_000, False), (51_001, True)])
 def test_shared_read_window_edge(pos: int, shared: bool) -> None:
     w = World()
