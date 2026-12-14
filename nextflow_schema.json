@@ -232,7 +232,7 @@
                 "shared_read_window": {
                     "type": "integer",
                     "minimum": 0,
-                    "default": 50000,
+                    "default": 500000,
                     "description": "lr-call filters a call (shared_reads) whose reads are held by stronger calls on another sequence or more than this many bp away (run-all --shared-read-window). 0 turns the filter off."
                 }
             }

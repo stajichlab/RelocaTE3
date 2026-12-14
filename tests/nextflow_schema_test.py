@@ -330,7 +330,7 @@ def test_long_read_param_types():
     assert props["long_read_min_depth"]["minimum"] == 1
     assert props["shared_read_window"]["type"] == "integer"
     assert props["shared_read_window"]["minimum"] == 0
-    assert props["shared_read_window"]["default"] == 50000
+    assert props["shared_read_window"]["default"] == 500000
     assert props["long_read_ref_te_annotation"]["format"] == "file-path"
     assert props["long_read_ref_te_annotation"]["exists"] is True
     assert "default" not in props["long_read_ref_te_annotation"]

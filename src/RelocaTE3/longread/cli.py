@@ -1289,7 +1289,7 @@ def _menu_lr_call(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--min-te-coverage", type=float, default=0.80,
                         help="Lowest median TE coverage of a call (spanning "
                         "or clip-only)")  # fmt: skip
-    parser.add_argument("--shared-read-window", type=int, default=50_000,
+    parser.add_argument("--shared-read-window", type=int, default=500_000,
                         help="A PASS call whose reads are held by stronger calls "
                         "on another sequence or more than this many bp away, "
                         "leaving fewer than --min-support, is filtered "

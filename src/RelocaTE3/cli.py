@@ -728,7 +728,7 @@ def _add_long_read_args(
         "--shared-read-window",
         dest="shared_read_window",
         type=int,
-        default=50_000,
+        default=500_000,
         help="Long reads only: lr-call filters a call (shared_reads) whose "
         "reads stronger calls on another sequence or more than this many bp "
         "away hold (0: off)",

@@ -702,7 +702,7 @@ def test_call_params_accept_bounds() -> None:
 
 
 def test_call_params_shared_read_window_default_and_check() -> None:
-    assert P3.shared_read_window == 50_000
+    assert P3.shared_read_window == 500_000
     CallParams(min_support=1, min_te_identity=0.8, merge_window=0,
                shared_read_window=0)  # fmt: skip
     with pytest.raises(ValueError, match="shared_read_window"):
@@ -748,8 +748,8 @@ def test_ghost_on_other_chromosome_loses_its_reads() -> None:
 def test_ghost_on_same_chromosome_beyond_window_filtered() -> None:
     w = World()
     _spanning(w, 1000, ["r0", "r1", "r2"])
-    _clip_call(w, 61_000, ["r0", "r1", "r2"])
-    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr3:61000": SHARED}
+    _clip_call(w, 601_000, ["r0", "r1", "r2"])
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr3:601000": SHARED}
 
 
 def test_nearby_pair_sharing_a_read_both_kept() -> None:
@@ -783,12 +783,24 @@ def test_call_keeping_pass_claims_its_shared_reads_too() -> None:
                                   "ref:Chr3:5000": SHARED}  # fmt: skip
 
 
-@pytest.mark.parametrize(("pos", "shared"), [(51_000, False), (51_001, True)])
+@pytest.mark.parametrize(("pos", "shared"), [(501_000, False), (501_001, True)])
 def test_shared_read_window_edge(pos: int, shared: bool) -> None:
     w = World()
     _spanning(w, 1000, ["r0", "r1", "r2"])
     ghost = _clip_call(w, pos, ["r0", "r1", "r2"])
     assert _filters(w.call())[ghost] == (SHARED if shared else ())
+
+
+@pytest.mark.parametrize(("gap", "shared"), [(51_931, False), (600_000, True)])
+def test_default_window_keeps_neighbour_of_a_long_read(gap: int,
+                                                       shared: bool) -> None:  # fmt: skip
+    # L8 panel gate: one >52 kb ONT read supports a spanning call and a real
+    # clip-only call 51,931 bp away; without it the clip call has 2 < 3 reads.
+    # The default window (500 kb) keeps both; 600 kb apart is still a ghost.
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2", "x"])
+    clip = _clip_call(w, 1000 + gap, ["x", "c1", "c2"])
+    assert _filters(w.call())[clip] == (SHARED if shared else ())
 
 
 def test_claims_from_near_calls_do_not_count_but_far_ones_do() -> None:
@@ -883,7 +895,7 @@ def test_shared_reads_independent_of_input_order() -> None:
     _spanning(w, 7000, ["b0", "b1", "x"])
     _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr1")
     _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr9")
-    _clip_call(w, 90_000, ["b0", "b1", "x", "y"], two_sided=True)
+    _clip_call(w, 600_000, ["b0", "b1", "x", "y"], two_sided=True)
     expected = w.call()
     assert [c.filters for c in expected].count(SHARED) == 3
     rng = random.Random(7)

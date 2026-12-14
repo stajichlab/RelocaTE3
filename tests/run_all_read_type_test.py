@@ -376,7 +376,7 @@ def test_long_shared_read_window_below_zero_rejected(tmp_path: Path, caplog) -> 
 
 
 @pytest.mark.parametrize(("extra", "value"), [
-    ([], "50000"), (["--shared-read-window", "0"], "0"),
+    ([], "500000"), (["--shared-read-window", "0"], "0"),
     (["--shared-read-window", "1000"], "1000"),
 ])  # fmt: skip
 def test_run_all_passes_shared_read_window_to_lr_call(

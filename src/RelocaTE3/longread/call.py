@@ -228,7 +228,7 @@ class CallParams:
     min_te_reads_fraction: float = 0.80
     min_family_fraction: float = 0.80
     min_te_coverage: float = 0.80
-    shared_read_window: int = 50_000
+    shared_read_window: int = 500_000
 
     def __post_init__(self) -> None:
         """Reject a support below 1, a negative window or a fraction outside [0, 1]."""

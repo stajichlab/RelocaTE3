@@ -131,7 +131,7 @@ Options:
   ``--repeatmasker``), ``--consensus-engine {auto,abpoa,spoa}`` (``lr-place``;
   ``auto`` uses abPOA when it runs on the CPU, which needs AVX2, else spoa),
   ``--min-depth N`` (``lr-genotype``, ``lr-absence``; default 5) and
-  ``--shared-read-window BP`` (``lr-call``; default 50000, 0 off: a call
+  ``--shared-read-window BP`` (``lr-call``; default 500000, 0 off: a call
   whose reads are held by a stronger call on another sequence or farther
   away is filtered ``shared_reads``).
 - Short-read only, refused with a long-read type: ``-2``, ``--te-aligner``,

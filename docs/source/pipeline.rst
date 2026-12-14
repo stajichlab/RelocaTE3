@@ -416,7 +416,7 @@ Long-read samples use the shared genome and te_library, and as reference TE anno
      - Minimum reads at a site to genotype it, in lr-genotype and lr-absence (run-all --min-depth). Default: the stages' own (5).
    * - ``--shared_read_window``
      - integer
-     - ``50000``
+     - ``500000``
      - lr-call filters a call (shared_reads) whose reads are held by stronger calls on another sequence or more than this many bp away (run-all --shared-read-window). 0 turns the filter off.
 
 Report options

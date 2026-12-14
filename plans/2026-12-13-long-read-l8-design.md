@@ -47,7 +47,8 @@ scripts in the 2026-12-13 session):
    clip-only; then higher median TE coverage; then more reads; then
    `call_id`). Walking that order, each call keeps the reads not already
    claimed by a stronger call that lies on another sequence or more than
-   `--shared-read-window` bp away (default 50,000); claims by stronger calls
+   `--shared-read-window` bp away (default 500,000 since 2026-12-14; first
+   50,000, see the note below); claims by stronger calls
    nearer than the window do not count. A call left with fewer than
    `min_support` own reads gets `shared_reads` (its row stays, as for every
    filter). Each call that keeps PASS claims its reads; a call filtered by
@@ -72,6 +73,20 @@ scripts in the 2026-12-13 session):
 
 Most of the 9 (adopted rule: 8) lost true calls are low-support somatic
 calls whose shared read went to a stronger ghost.
+
+### 2026-12-14: default window raised to 500 kb after the panel gate
+
+The L8 panel gate (`validation/longread_l8`, job 33015784) passed but lost
+one true call at the 50 kb default: small panel ONT-HQ 5x, homozygous RIRE3
+at Chr3:1887520 (clip-only, 2 reads, full TE coverage) got `shared_reads`.
+One of its two ONT reads is >52 kb long and also supports a true spanning
+call at Chr3:1835584, 51,931 bp away, just beyond 50 kb, so that legitimate
+neighbour counted as a distant claim. On the relocate-benchmark what-if,
+windows of 50, 100, 200 and 500 kb all remove the same 1,442 of 1,548 false
+calls and lose the same 8 true calls (the ghosts are Mb away or on other
+chromosomes). The default is now 500,000 bp, longer than nearly all ONT
+reads, ultra-long included. Noted follow-up (not now): a window based on
+read length.
 
 ## Gates
 

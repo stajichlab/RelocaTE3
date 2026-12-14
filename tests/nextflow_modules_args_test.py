@@ -271,7 +271,7 @@ def _lr_plans():
             repeatmasker="rm.out", family_map="map.tsv", min_depth=5,
             read_type="hifi", te_library="te.fa", consensus_engine="auto",
             target="ALL", te_name="repeat", left=None, reads=None, bam=None,
-            shared_read_window=50000,
+            shared_read_window=500000,
         )  # fmt: skip
         values.update(source)
         return lr_run.plan_stages(argparse.Namespace(**values))
