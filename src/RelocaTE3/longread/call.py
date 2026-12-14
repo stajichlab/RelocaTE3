@@ -52,8 +52,8 @@ Calls (:func:`call_clusters`):
    ``te_read_fraction < min_te_reads_fraction``); ``FAMILY_DISCORDANT``
    (hit reads and ``family_fraction < min_family_fraction``);
    ``LOW_SUPPORT`` (``n_reads < min_support``); ``LOW_TE_FRACTION``
-   (``SPANNING`` and ``median_te_coverage < min_te_coverage``, comparing the
-   4-decimal rounded median).
+   (``median_te_coverage < min_te_coverage``, comparing the 4-decimal
+   rounded median; both tiers since L8, where it was ``SPANNING`` only).
 9. Output is ordered by ``(reference_id, sequence_id, position, first
    cluster_id)``; ``call_id`` is ``{reference_id}:{sequence_id}:{position}``
    with ``.1``, ``.2`` ... on repeats, as for clusters.
@@ -201,7 +201,7 @@ class CallParams:
             clusters.
         min_te_reads_fraction: Lowest fraction of reads with a TE hit.
         min_family_fraction: Lowest fraction of hit reads of the top family.
-        min_te_coverage: Lowest median TE coverage of spanning calls.
+        min_te_coverage: Lowest median TE coverage of a call (either tier).
     """
 
     min_support: int
@@ -345,7 +345,7 @@ def _make_call(group: list[Cluster], facts: Mapping[str, SignatureFacts],
         FilterReason.FAMILY_DISCORDANT: hits > 0
         and vote.family_fraction < params.min_family_fraction,
         FilterReason.LOW_SUPPORT: vote.n_reads < params.min_support,
-        FilterReason.LOW_TE_FRACTION: spanning and coverage < params.min_te_coverage,
+        FilterReason.LOW_TE_FRACTION: coverage < params.min_te_coverage,
     }
     kinds = [facts[sid].kind for sid in sig_ids]
     sides = [facts[sid].clip_side for sid in sig_ids

@@ -1283,7 +1283,8 @@ def _menu_lr_call(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--min-family-fraction", type=float, default=0.80,
                         help="Lowest fraction of hit reads of the top family")  # fmt: skip
     parser.add_argument("--min-te-coverage", type=float, default=0.80,
-                        help="Lowest median TE coverage of a spanning call")  # fmt: skip
+                        help="Lowest median TE coverage of a call (spanning "
+                        "or clip-only)")  # fmt: skip
     parser.set_defaults(func=cmd_lr_call)
     return parser
 

@@ -515,8 +515,10 @@ def test_lr_call_on_hand_written_tables(
     assert meta["read_type"] == "hifi" and meta["reference_id"] == "ref"
     assert [(c.locus.start, c.tier, c.family, c.filters) for c in calls] == [
         (5001, CallTier.SPANNING, "synTE", ()),
+        # L8: clip-only coverage 0.0 < 0.80 now also gives LOW_TE_FRACTION
         (20_000, CallTier.CLIP_ONLY, NO_HIT,
-         (FilterReason.NO_TE_HIT, FilterReason.LOW_SUPPORT)),
+         (FilterReason.NO_TE_HIT, FilterReason.LOW_SUPPORT,
+          FilterReason.LOW_TE_FRACTION)),
     ]  # fmt: skip
     assert calls[0].n_reads == 3 and calls[0].median_identity == 0.95
     row = _timing(out)[0]

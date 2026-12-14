@@ -344,19 +344,44 @@ def test_low_support() -> None:
     assert _one(w, one).passed
 
 
-def test_low_te_fraction_only_for_spanning() -> None:
+def test_low_te_fraction_spanning() -> None:
     w = World()
     w.add(1000, [_s(f"r{i}", 1000, _te(coverage=0.5)) for i in range(3)])
     c = _one(w)
     assert c.median_te_coverage == 0.5
     assert c.filters == (FilterReason.LOW_TE_FRACTION,)
 
+
+def test_low_te_fraction_clip_only_low_coverage_filtered() -> None:
+    # L8: the coverage filter applies to clip-only calls too
     clip = World()
     clip.add(1000, [_s(f"r{i}", 1000, _te(coverage=0.5), CLIP) for i in range(3)])
     c = _one(clip)
     assert c.tier is CallTier.CLIP_ONLY
     assert c.median_te_coverage == 0.5
+    assert c.filters == (FilterReason.LOW_TE_FRACTION,)
+
+
+def test_low_te_fraction_clip_only_high_coverage_kept() -> None:
+    clip = World()
+    clip.add(1000, [_s(f"r{i}", 1000, _te(coverage=0.9), CLIP) for i in range(3)])
+    c = _one(clip)
+    assert c.tier is CallTier.CLIP_ONLY
     assert c.passed
+
+
+def test_low_te_fraction_clip_only_compares_rounded_median() -> None:
+    # 0.79996 rounds to 0.8, which is not below min_te_coverage 0.80
+    kept = World()
+    kept.add(1000, [_s(f"r{i}", 1000, _te(coverage=0.79996), CLIP)
+                    for i in range(3)])  # fmt: skip
+    c = _one(kept)
+    assert c.median_te_coverage == 0.8
+    assert c.passed
+    low = World()
+    low.add(1000, [_s(f"r{i}", 1000, _te(coverage=0.79994), CLIP)
+                   for i in range(3)])  # fmt: skip
+    assert _one(low).filters == (FilterReason.LOW_TE_FRACTION,)
 
 
 def test_median_te_coverage_is_statistics_median_rounded() -> None:
@@ -372,7 +397,9 @@ def test_no_hits_clip_only_filters_in_order() -> None:
     w.add(1000, [_s("r1", 1000, NONE_TE, CLIP)])
     two = CallParams(min_support=2, min_te_identity=MIN_ID, merge_window=50)
     c = _one(w, two)
-    assert c.filters == (FilterReason.NO_TE_HIT, FilterReason.LOW_SUPPORT)
+    # L8: clip-only coverage 0.0 < 0.80 now also gives LOW_TE_FRACTION
+    assert c.filters == (FilterReason.NO_TE_HIT, FilterReason.LOW_SUPPORT,
+                         FilterReason.LOW_TE_FRACTION)  # fmt: skip
     assert (c.family, c.te_strand) == (NO_HIT, ".")
     assert (c.family_fraction, c.strand_fraction, c.te_read_fraction) == (
         0.0, 0.0, 0.0)  # fmt: skip
