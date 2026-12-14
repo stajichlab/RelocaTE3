@@ -26,9 +26,30 @@
   per `relocaTE3 lr-*` stage, beside short-read samples; all samples join one
   cohort. New parameters `long_read_ref_te_annotation`, `ref_te_family_map`,
   `consensus_engine` and `long_read_min_depth`; new `test_longread` profile.
+- **Long-read `shared_reads` filter** (L8): `lr-call` filters a call whose
+  reads are already held by stronger calls (spanning first, then two-sided
+  and one-sided clip-only; then higher TE coverage, more reads) on another
+  sequence or more than `--shared-read-window` bp away, leaving it fewer
+  than the minimum support. These "ghost" calls come from reads with a
+  supplementary alignment onto another copy of the same repeat. New option
+  `--shared-read-window BP` on `lr-call` and as a long-read option of
+  `run-all` / `run-batch`, Nextflow parameter `shared_read_window`; default
+  500000, `0` turns the filter off. Reads near each other (within the
+  window) still support both calls, so one read spanning two nearby
+  insertions keeps both.
 
 ### Changed
 
+- **Long-read precision** (L8): `lr-call`'s `low_te_fraction` filter (median
+  TE coverage of the read evidence below 0.80) now also applies to
+  clip-only calls, not only spanning ones. With the new `shared_reads`
+  filter (Added) this changes long-read `results/` by design: fewer false
+  calls. On relocate-benchmark's 18 simulated long-read samples (what-if on
+  existing outputs) the two rules remove 1,442 of 1,548 false calls and 8 of
+  6,041 true calls. `run-all` skips `lr-call` when its calls table exists,
+  so to apply L8 to an old run, rerun into a fresh `--outdir` (or delete
+  `longread/<sample>.calls.tsv.gz`; the later stages then rerun because
+  their inputs are newer).
 - **Long reads on whole genomes** (L7): `lr-place` and `lr-genotype` skip
   calls that `lr-call` filtered. Each call still has one row in
   `sites.tsv.gz` and `genotypes.tsv.gz`, marked placement `skipped` and

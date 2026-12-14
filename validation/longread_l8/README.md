@@ -40,7 +40,8 @@ without it), 8 CPUs, 32 GB, 8 h: 20 `run-all` runs on the Chr3 2 Mb genome
 Platforms `hifi` and `ont-hq`; names `<dataset>_<platform>[_<manifest sample>]`.
 The run-all arguments per dataset are the L7 panel gate's
 (`validation/longread_l7/run_panels.slurm`), the same on both sides (L8's
-`--shared-read-window` stays at its default, 50,000, on the after side).
+`--shared-read-window` stays at its default on the after side: 500,000
+since `bfb8632`, 50,000 in the first gate run, job 33015784).
 
 | Dataset | Reads | Genome | TE library | `--repeatmasker` | Truth |
 |---|---|---|---|---|---|

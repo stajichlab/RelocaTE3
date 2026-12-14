@@ -75,6 +75,12 @@ Per cluster:
 3. Filters: minimum reads (per read type, above); median insert TE
    coverage >= 0.8 for spanning calls; minimum hit identity per read type
    (tuned once on the panel, recorded).
+   *Amended 2026-12-14 (L8):* the median TE coverage filter
+   (`low_te_fraction`) now applies to clip-only calls too, over their
+   clipped sequence. A further lr-call filter, `shared_reads` (rule 10 in
+   `longread/call.py`), was added in L8: a call left with too few reads once
+   reads held by stronger distant calls are removed
+   (`plans/2026-12-13-long-read-l8-design.md`).
 4. Merge calls of the same family within the cluster window into one call
    (fixes the L2 limit where length splitting leaves two clusters at one
    site). Different families nearby stay separate.
