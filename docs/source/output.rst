@@ -85,8 +85,9 @@ or a comma-separated list of these reasons, in this order:
     ``ont-hq``, 3 for ``ont`` and ``clr``).
 ``low_te_fraction``
     Median TE coverage of the reads' inserted (spanning calls) or clipped
-    (clip-only calls) sequence below ``lr-call --min-te-coverage`` (0.80). Applies to clip-only
-    calls since L8; before, spanning calls only.
+    (clip-only calls) sequence below ``lr-call --min-te-coverage``
+    (0.80). Applies to clip-only calls since L8; before, spanning calls
+    only.
 ``duplicate``
     A nearby PASS site of the same family with more reads was kept as the
     same insertion (lr-place).

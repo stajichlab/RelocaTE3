@@ -49,7 +49,8 @@
   6,041 true calls. `run-all` skips `lr-call` when its calls table exists,
   so to apply L8 to an old run, rerun into a fresh `--outdir` (or delete
   `longread/<sample>.calls.tsv.gz`; the later stages then rerun because
-  their inputs are newer).
+  their inputs are newer). The same skip ignores a changed
+  `--shared-read-window` on a rerun into the same `--outdir`.
 - **Long reads on whole genomes** (L7): `lr-place` and `lr-genotype` skip
   calls that `lr-call` filtered. Each call still has one row in
   `sites.tsv.gz` and `genotypes.tsv.gz`, marked placement `skipped` and

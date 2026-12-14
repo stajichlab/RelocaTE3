@@ -46,8 +46,8 @@ Tests: ghost on another chromosome loses its reads and is filtered; nearby
 pair sharing a read both kept; ranking order; window edge; 0 disables;
 read ids with colons. Commit.
 
-*Note 2026-12-14:* the default became 500,000 bp after the first panel gate
-(one true call lost at 50 kb; see the design's 2026-12-14 section).
+*Note 2026-12-13:* the default became 500,000 bp after the first panel gate
+(one true call lost at 50 kb; see the design's 2026-12-13 section).
 
 ### Task 3: gate scripts (controller runs via sbatch)
 `validation/longread_l8/`: run-all before (`fad14a5` detached worktree) and

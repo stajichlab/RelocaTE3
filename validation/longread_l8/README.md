@@ -131,3 +131,7 @@ records its commit in `$OUT/<side>/COMMIT`; a later run at another commit is
 refused, so remove `$OUT/after` after new commits on this branch (the before
 side can stay). Scoring always reruns. Clean up afterwards with `git
 worktree remove ../RelocaTE3-l8-before`.
+
+Note: the log's `version` lines come from the editable install's metadata
+(set at `pixi install` time), so they can name an older commit; the `commit`
+lines record the code that actually ran.
