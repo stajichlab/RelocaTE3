@@ -880,14 +880,13 @@ def test_shared_reads_independent_of_input_order() -> None:
         assert call_clusters(w.clusters, dict(facts), w.te, P3) == expected
 
 
-def test_call_flagged_shared_reads_still_claims_its_reads() -> None:
-    # Rule 10: every call walked claims all its reads, whatever its outcome.
-    # Chr3:1000 claims r0..r2; Chr5:1000 (two-sided) loses them but claims
-    # them at Chr5; Chr3:5000 (one-sided) is near Chr3:1000 but far from
-    # Chr5:1000, so it loses them too.
+def test_call_flagged_shared_reads_claims_no_reads() -> None:
+    # Rule 10: only calls that keep PASS claim their reads (L8 decision).
+    # Chr3:1000 claims r0..r2; Chr5:1000 (two-sided) loses them and claims
+    # nothing; Chr3:5000 (one-sided) is near Chr3:1000, so it keeps them.
     w = World()
     _spanning(w, 1000, ["r0", "r1", "r2"])
     _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr5", two_sided=True)
     _clip_call(w, 5000, ["r0", "r1", "r2"])
-    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr3:5000": SHARED,
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr3:5000": (),
                                   "ref:Chr5:1000": SHARED}  # fmt: skip

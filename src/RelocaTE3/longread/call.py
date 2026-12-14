@@ -67,9 +67,9 @@ Calls (:func:`call_clusters`):
     reads are its reads minus those already claimed by a stronger call on
     another ``(reference_id, sequence_id)`` or more than
     ``shared_read_window`` bp away (claims by stronger calls within the
-    window do not count); the call then claims all its reads at its
-    position, whatever its outcome. With fewer than ``min_support`` own
-    reads it gets ``SHARED_READS``. No other column changes.
+    window do not count). With fewer than ``min_support`` own reads it gets
+    ``SHARED_READS`` and claims none; otherwise it keeps PASS and claims all
+    its reads at its position. No other column changes.
 
 Signature counts (``n_ins`` ... ``n_clip_right``) are over the group's
 union of signatures, each counted once; clip sides are counted over CLIP
@@ -427,10 +427,11 @@ def _flag_shared_reads(calls: list[Call], reads: Mapping[str, frozenset[str]],
         own = [r for r in reads[call.call_id]
                if not any(k != key or abs(p - pos) > window
                           for k, p in claims.get(r, ()))]  # fmt: skip
+        if len(own) < params.min_support:
+            shared.add(call.call_id)  # a filtered call claims nothing
+            continue
         for r in reads[call.call_id]:
             claims.setdefault(r, []).append((key, pos))
-        if len(own) < params.min_support:
-            shared.add(call.call_id)
     return [replace(c, filters=(*c.filters, FilterReason.SHARED_READS))
             if c.call_id in shared else c for c in calls]  # fmt: skip
 

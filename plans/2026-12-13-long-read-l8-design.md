@@ -50,7 +50,11 @@ scripts in the 2026-12-13 session):
    `--shared-read-window` bp away (default 50,000); claims by stronger calls
    nearer than the window do not count. A call left with fewer than
    `min_support` own reads gets `shared_reads` (its row stays, as for every
-   filter). Reads are identified by read id; a call's reads are those of its
+   filter). Each call that keeps PASS claims its reads; a call filtered by
+   `shared_reads` claims none (decided 2026-12-13: on the benchmark what-if
+   this removes the same 1,442 false calls and loses 8 true calls instead of
+   9, because a filtered ghost can no longer take reads from a weaker real
+   call near the true one). Reads are identified by read id; a call's reads are those of its
    clusters' signatures.
 3. **Option plumbing:** `lr-call --shared-read-window` (0 disables the rule),
    `run-all` long-read option, Nextflow param, schema/docs in step (the
@@ -63,10 +67,11 @@ scripts in the 2026-12-13 session):
 | | False calls removed (of 1,548) | True calls lost (of 6,041) | Precision |
 |---|---|---|---|
 | 1 only | 1,218 | 2 | ~0.95 |
-| 1 + 2 (50 kb) | 1,442 | 9 | HiFi 0.987-0.991, ONT-HQ 0.974-0.981 |
+| 1 + 2 (50 kb), filtered calls also claim | 1,442 | 9 | HiFi 0.987-0.991, ONT-HQ 0.974-0.981 |
+| 1 + 2 (50 kb), only PASS calls claim (adopted) | 1,442 | 8 | not re-measured |
 
-Most of the 9 lost true calls are low-support somatic calls whose shared
-read went to a stronger ghost.
+Most of the 9 (adopted rule: 8) lost true calls are low-support somatic
+calls whose shared read went to a stronger ghost.
 
 ## Gates
 

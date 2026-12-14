@@ -1445,3 +1445,28 @@ def test_lr_call_rejects_bad_params(option: list[str], tmp_path: Path) -> None:
     assert rc == 1
     assert _timing(out)[0]["status"] == "ValueError"
     assert not (out / "S.calls.tsv.gz").exists()
+
+
+def test_shared_read_window_defaults_agree() -> None:
+    """CallParams, lr-call, run-all and nextflow.config share one default."""
+    import argparse
+    import re
+
+    from RelocaTE3 import cli as top
+    from RelocaTE3.longread.call import CallParams
+    from RelocaTE3.longread.cli import _menu_lr_call
+
+    params = CallParams(min_support=1, min_te_identity=0.8, merge_window=0)
+    lr_call = argparse.ArgumentParser()
+    _menu_lr_call(lr_call)
+    run_all = argparse.ArgumentParser()
+    top._menu_run_all(run_all)
+    config = (Path(__file__).resolve().parent.parent / "nextflow.config").read_text()
+    (nf,) = re.findall(r"^\s*shared_read_window\s*=\s*(\d+)\s*$", config, re.M)
+    defaults = {
+        "CallParams": params.shared_read_window,
+        "lr-call": lr_call.get_default("shared_read_window"),
+        "run-all": run_all.get_default("shared_read_window"),
+        "nextflow.config": int(nf),
+    }
+    assert set(defaults.values()) == {50_000}, defaults
