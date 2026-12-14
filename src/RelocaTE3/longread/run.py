@@ -244,7 +244,8 @@ def plan_stages(args: argparse.Namespace) -> list[Stage]:
         Stage("lr-call", calls, _with_partial(calls), lr._menu_lr_call,
               lr.cmd_lr_call,
               [*so, "--clusters", str(clusters), "--signatures", str(sigs),
-               "--te-hits", str(hits)]),
+               "--te-hits", str(hits), "--shared-read-window",
+               str(args.shared_read_window)]),
         # sites.tsv.gz is written after te_insertions.fa: it marks completion
         Stage("lr-place", sites, _with_partial(fasta, sites), lr._menu_lr_place,
               lr.cmd_lr_place,

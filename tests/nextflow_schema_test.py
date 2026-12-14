@@ -47,6 +47,7 @@ RUN_ALL_DEST = {
     "ref_te_family_map": "family_map",
     "consensus_engine": "consensus_engine",
     "long_read_min_depth": "min_depth",
+    "shared_read_window": "shared_read_window",
 }
 
 
@@ -312,6 +313,7 @@ def test_long_read_params_have_their_own_schema_group():
         "ref_te_family_map",
         "consensus_engine",
         "long_read_min_depth",
+        "shared_read_window",
     }
     assert {"$ref": "#/$defs/long_read_options"} in schema["allOf"]
 
@@ -326,6 +328,9 @@ def test_long_read_param_types():
     assert props["ref_te_family_map"]["exists"] is True
     assert props["long_read_min_depth"]["type"] == "integer"
     assert props["long_read_min_depth"]["minimum"] == 1
+    assert props["shared_read_window"]["type"] == "integer"
+    assert props["shared_read_window"]["minimum"] == 0
+    assert props["shared_read_window"]["default"] == 50000
     assert props["long_read_ref_te_annotation"]["format"] == "file-path"
     assert props["long_read_ref_te_annotation"]["exists"] is True
     assert "default" not in props["long_read_ref_te_annotation"]

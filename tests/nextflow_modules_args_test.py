@@ -271,6 +271,7 @@ def _lr_plans():
             repeatmasker="rm.out", family_map="map.tsv", min_depth=5,
             read_type="hifi", te_library="te.fa", consensus_engine="auto",
             target="ALL", te_name="repeat", left=None, reads=None, bam=None,
+            shared_read_window=50000,
         )  # fmt: skip
         values.update(source)
         return lr_run.plan_stages(argparse.Namespace(**values))
@@ -325,6 +326,7 @@ def test_long_read_module_passes_every_run_all_argument(step):
         ("lr-annotate", "task.cpus"),
         ("lr-place", "task.cpus"),
         ("lr-place", "params.consensus_engine"),
+        ("lr-call", "params.shared_read_window"),
         ("lr-genotype", "params.long_read_min_depth"),
         ("lr-absence", "params.long_read_min_depth"),
         ("lr-export", "params.target"),

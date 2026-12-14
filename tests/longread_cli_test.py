@@ -537,6 +537,44 @@ def test_lr_call_thresholds_from_options(tmp_path: Path) -> None:
     assert FilterReason.LOW_SUPPORT in first.filters
 
 
+def _ghost_tables(tmp_path: Path) -> list[str]:
+    """3 reads with a synTE INS at chr1:5000; the same reads clip at 120000."""
+    spanning = [_ins(f"s{i}", f"m54:1/ccs:{i}", 5000) for i in range(3)]
+    ghost = [_clip(f"c{i}", f"m54:1/ccs:{i}", 120_000) for i in range(3)]
+    paths = {k: tmp_path / f"in.{k}.tsv.gz" for k in ("clusters", "sigs", "hits")}
+    write_signatures(paths["sigs"], [*spanning, *ghost], read_type=ReadType.HIFI,
+                     reference_id="ref")  # fmt: skip
+    write_te_hits(paths["hits"], [_hit(s) for s in (*spanning, *ghost)],
+                  read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
+    write_clusters(paths["clusters"], [_cluster("k1", 5000, spanning),
+                                       _cluster("k2", 120_000, ghost)],
+                   read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
+    return ["--clusters", str(paths["clusters"]), "--signatures", str(paths["sigs"]),
+            "--te-hits", str(paths["hits"])]  # fmt: skip
+
+
+@pytest.mark.parametrize(("window", "ghost_filters"), [
+    (None, (FilterReason.SHARED_READS,)),  # default 50000: 115 kb is beyond it
+    ("200000", ()),
+    ("0", ()),
+])  # fmt: skip
+def test_lr_call_shared_read_window(tmp_path: Path, caplog, window: str | None,
+                                    ghost_filters: tuple) -> None:  # fmt: skip
+    caplog.set_level("INFO")
+    out = tmp_path / "o"
+    extra = [] if window is None else ["--shared-read-window", window]
+    assert main(["lr-call", "--sample", "S", "-o", str(out),
+                 *_ghost_tables(tmp_path), *extra]) == 0  # fmt: skip
+    _, calls = read_calls(out / "S.calls.tsv.gz")
+    calls = list(calls)
+    assert [(c.locus.start, c.filters) for c in calls] == [
+        (5000, ()), (120_000, ghost_filters)]  # fmt: skip
+    assert calls[1].n_reads == 3
+    n = len(ghost_filters)
+    assert f"shared_reads: {n} calls filtered (window {window or 50000} bp)" in (
+        caplog.text)  # fmt: skip
+
+
 def test_lr_call_refuses_existing_output(tmp_path: Path) -> None:
     args = ["lr-call", "--sample", "S", "-o", str(tmp_path / "o"),
             *_call_tables(tmp_path)]  # fmt: skip
@@ -1398,7 +1436,7 @@ def test_lr_call_rejects_hit_for_unknown_signature(
 @pytest.mark.parametrize("option", [
     ["--min-support", "0"], ["--merge-window", "-1"], ["--min-te-identity", "1.5"],
     ["--min-te-reads-fraction", "-0.1"], ["--min-family-fraction", "2"],
-    ["--min-te-coverage", "1.01"],
+    ["--min-te-coverage", "1.01"], ["--shared-read-window", "-1"],
 ])  # fmt: skip
 def test_lr_call_rejects_bad_params(option: list[str], tmp_path: Path) -> None:
     out = tmp_path / "o"

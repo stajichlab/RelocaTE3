@@ -699,3 +699,195 @@ def test_call_params_accept_bounds() -> None:
     CallParams(min_support=1, min_te_identity=0.0, merge_window=0,
                min_te_reads_fraction=1.0, min_family_fraction=0.0,
                min_te_coverage=1.0)  # fmt: skip
+
+
+def test_call_params_shared_read_window_default_and_check() -> None:
+    assert P3.shared_read_window == 50_000
+    CallParams(min_support=1, min_te_identity=0.8, merge_window=0,
+               shared_read_window=0)  # fmt: skip
+    with pytest.raises(ValueError, match="shared_read_window"):
+        CallParams(min_support=1, min_te_identity=0.8, merge_window=0,
+                   shared_read_window=-1)  # fmt: skip
+
+
+# --- shared_reads (rule 10, L8) ----------------------------------------------
+
+
+def _spanning(w: World, pos: int, reads: list[str], *, seq: str = "Chr3",
+              coverage: float = 1.0) -> str:  # fmt: skip
+    return w.add(pos, [_s(r, pos, _te(coverage=coverage)) for r in reads], seq=seq)
+
+
+def _clip_call(w: World, pos: int, reads: list[str], *, seq: str = "Chr3",
+               coverage: float = 1.0, two_sided: bool = False) -> str:  # fmt: skip
+    sides = [ClipSide.LEFT if two_sided and i == 0 else ClipSide.RIGHT
+             for i in range(len(reads))]  # fmt: skip
+    return w.add(pos, [_s(r, pos, _te(coverage=coverage), CLIP, side=side)
+                       for r, side in zip(reads, sides)], seq=seq)  # fmt: skip
+
+
+def _filters(calls: list[Call]) -> dict[str, tuple[FilterReason, ...]]:
+    return {c.call_id: c.filters for c in calls}
+
+
+SHARED = (FilterReason.SHARED_READS,)
+
+
+def test_ghost_on_other_chromosome_loses_its_reads() -> None:
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr5")
+    calls = w.call()
+    assert _filters(calls) == {"ref:Chr3:1000": (), "ref:Chr5:1000": SHARED}
+    ghost = calls[1]
+    # the ghost keeps its own numbers; only the filter is added
+    assert (ghost.n_reads, ghost.n_clip_right, ghost.median_te_coverage) == (
+        3, 3, 1.0)  # fmt: skip
+
+
+def test_ghost_on_same_chromosome_beyond_window_filtered() -> None:
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    _clip_call(w, 61_000, ["r0", "r1", "r2"])
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr3:61000": SHARED}
+
+
+def test_nearby_pair_sharing_a_read_both_kept() -> None:
+    # one long read spans two real insertions 6 kb apart
+    w = World()
+    _spanning(w, 1000, ["a0", "a1", "a2", "x"])
+    _spanning(w, 7000, ["b0", "b1", "x"])
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr3:7000": ()}
+
+
+def test_partly_shared_ghost_keeps_enough_own_reads() -> None:
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    _clip_call(w, 1000, ["r0", "g1", "g2", "g3"], seq="Chr5")  # 3 own reads left
+    _clip_call(w, 1000, ["r0", "r1", "h1", "h2"], seq="Chr7")  # 2 own reads left
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr5:1000": (),
+                                  "ref:Chr7:1000": SHARED}  # fmt: skip
+
+
+@pytest.mark.parametrize(("pos", "shared"), [(51_000, False), (51_001, True)])
+def test_shared_read_window_edge(pos: int, shared: bool) -> None:
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    ghost = _clip_call(w, pos, ["r0", "r1", "r2"])
+    assert _filters(w.call())[ghost] == (SHARED if shared else ())
+
+
+def test_claims_from_near_calls_do_not_count_but_far_ones_do() -> None:
+    # Chr3:1000 (strongest) claims r0..r2; Chr3:5000 is near it, so it keeps
+    # them and claims them too; Chr5:1000 is far from both and loses them.
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    _spanning(w, 5000, ["r0", "r1", "r2"], coverage=0.9)
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr5")
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr3:5000": (),
+                                  "ref:Chr5:1000": SHARED}  # fmt: skip
+
+
+def test_spanning_outranks_clip_only() -> None:
+    w = World()
+    # the clip-only call has more coverage, more reads and the smaller call_id
+    _clip_call(w, 1000, ["r0", "r1", "r2", "r3"], seq="Chr1", two_sided=True)
+    _spanning(w, 1000, ["r0", "r1", "r2"], seq="Chr9", coverage=0.85)
+    assert _filters(w.call()) == {"ref:Chr1:1000": SHARED, "ref:Chr9:1000": ()}
+
+
+def test_two_sided_clip_outranks_one_sided() -> None:
+    w = World()
+    _clip_call(w, 1000, ["r0", "r1", "r2", "r3"], seq="Chr1")
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr9", coverage=0.85,
+               two_sided=True)  # fmt: skip
+    assert _filters(w.call()) == {"ref:Chr1:1000": SHARED, "ref:Chr9:1000": ()}
+
+
+def test_higher_coverage_outranks_more_reads() -> None:
+    w = World()
+    _clip_call(w, 1000, ["r0", "r1", "r2", "r3"], seq="Chr1", coverage=0.9)
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr9", coverage=0.95)
+    assert _filters(w.call()) == {"ref:Chr1:1000": SHARED, "ref:Chr9:1000": ()}
+
+
+def test_more_reads_outrank_call_id() -> None:
+    w = World()
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr1")
+    _clip_call(w, 1000, ["r0", "r1", "r2", "r3"], seq="Chr9")
+    assert _filters(w.call()) == {"ref:Chr1:1000": SHARED, "ref:Chr9:1000": ()}
+
+
+def test_call_id_breaks_full_ties() -> None:
+    w = World()
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr9")
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr1")
+    assert _filters(w.call()) == {"ref:Chr1:1000": (), "ref:Chr9:1000": SHARED}
+
+
+def test_shared_read_window_zero_disables() -> None:
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr5")
+    off = CallParams(min_support=3, min_te_identity=MIN_ID, merge_window=50,
+                     shared_read_window=0)  # fmt: skip
+    assert all(c.passed for c in w.call(off))
+
+
+def test_filtered_call_never_claims_reads() -> None:
+    # the spanning call would outrank the clip call, but fails low_support
+    w = World()
+    _spanning(w, 1000, ["r0", "r1"])
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr5")
+    assert _filters(w.call()) == {
+        "ref:Chr3:1000": (FilterReason.LOW_SUPPORT,), "ref:Chr5:1000": ()}  # fmt: skip
+
+
+def test_ghost_with_other_filters_gets_no_shared_reads() -> None:
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr5", coverage=0.5)
+    assert _filters(w.call())["ref:Chr5:1000"] == (FilterReason.LOW_TE_FRACTION,)
+
+
+def test_read_ids_with_colons_are_kept_whole() -> None:
+    # Signature ids are "<read>:<kind>:<pos>:<n>"; splitting them on ':' would
+    # make every "m54:1/ccs:<k>" read the same read.
+    w = World()
+    _spanning(w, 1000, ["m54:1/ccs:1", "m54:1/ccs:2", "m54:1/ccs:3"])
+    _clip_call(w, 1000, ["m54:1/ccs:4", "m54:1/ccs:5", "m54:1/ccs:6"], seq="Chr5")
+    _clip_call(w, 1000, ["m54:1/ccs:1", "m54:1/ccs:2", "m54:1/ccs:3"], seq="Chr7")
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr5:1000": (),
+                                  "ref:Chr7:1000": SHARED}  # fmt: skip
+
+
+def test_shared_reads_independent_of_input_order() -> None:
+    import random
+
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2", "x"])
+    _spanning(w, 7000, ["b0", "b1", "x"])
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr1")
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr9")
+    _clip_call(w, 90_000, ["b0", "b1", "x", "y"], two_sided=True)
+    expected = w.call()
+    assert [c.filters for c in expected].count(SHARED) == 3
+    rng = random.Random(7)
+    for _ in range(10):
+        rng.shuffle(w.clusters)
+        facts = list(w.facts.items())
+        rng.shuffle(facts)
+        assert call_clusters(w.clusters, dict(facts), w.te, P3) == expected
+
+
+def test_call_flagged_shared_reads_still_claims_its_reads() -> None:
+    # Rule 10: every call walked claims all its reads, whatever its outcome.
+    # Chr3:1000 claims r0..r2; Chr5:1000 (two-sided) loses them but claims
+    # them at Chr5; Chr3:5000 (one-sided) is near Chr3:1000 but far from
+    # Chr5:1000, so it loses them too.
+    w = World()
+    _spanning(w, 1000, ["r0", "r1", "r2"])
+    _clip_call(w, 1000, ["r0", "r1", "r2"], seq="Chr5", two_sided=True)
+    _clip_call(w, 5000, ["r0", "r1", "r2"])
+    assert _filters(w.call()) == {"ref:Chr3:1000": (), "ref:Chr3:5000": SHARED,
+                                  "ref:Chr5:1000": SHARED}  # fmt: skip
