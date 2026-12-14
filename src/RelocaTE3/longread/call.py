@@ -52,11 +52,24 @@ Calls (:func:`call_clusters`):
    ``te_read_fraction < min_te_reads_fraction``); ``FAMILY_DISCORDANT``
    (hit reads and ``family_fraction < min_family_fraction``);
    ``LOW_SUPPORT`` (``n_reads < min_support``); ``LOW_TE_FRACTION``
-   (``SPANNING`` and ``median_te_coverage < min_te_coverage``, comparing the
-   4-decimal rounded median).
+   (``median_te_coverage < min_te_coverage``, comparing the 4-decimal
+   rounded median; both tiers since L8, where it was ``SPANNING`` only).
 9. Output is ordered by ``(reference_id, sequence_id, position, first
    cluster_id)``; ``call_id`` is ``{reference_id}:{sequence_id}:{position}``
    with ``.1``, ``.2`` ... on repeats, as for clusters.
+10. Shared reads (L8; off when ``shared_read_window`` is 0): after rule 8,
+    only calls with no filter take part. A call's reads are the read ids
+    (:attr:`SignatureFacts.read_id`, never parsed from signature ids) of its
+    group's signatures. Calls are ranked ``SPANNING`` first, then
+    ``CLIP_ONLY`` with both clip sides (``n_clip_left`` and ``n_clip_right``
+    > 0), then one-sided ``CLIP_ONLY``; then higher ``median_te_coverage``;
+    then more ``n_reads``; then ``call_id``. Walking that order, a call's own
+    reads are its reads minus those already claimed by a stronger call on
+    another ``(reference_id, sequence_id)`` or more than
+    ``shared_read_window`` bp away (claims by stronger calls within the
+    window do not count). With fewer than ``min_support`` own reads it gets
+    ``SHARED_READS`` and claims none; otherwise it keeps PASS and claims all
+    its reads at its position. No other column changes.
 
 Signature counts (``n_ins`` ... ``n_clip_right``) are over the group's
 union of signatures, each counted once; clip sides are counted over CLIP
@@ -79,6 +92,8 @@ from RelocaTE3.longread.model import (
 
 #: Filter reasons set by lr-place, never by lr-call.
 _PLACE_REASONS = (FilterReason.DUPLICATE, FilterReason.REF_TE_BOUNDARY)
+#: Filter reasons not checked per call in rule 8.
+_LATER_REASONS = (*_PLACE_REASONS, FilterReason.SHARED_READS)
 
 NESTED_MIN_BP = 50
 NESTED_MAX_OVERLAP = 0.10
@@ -201,7 +216,10 @@ class CallParams:
             clusters.
         min_te_reads_fraction: Lowest fraction of reads with a TE hit.
         min_family_fraction: Lowest fraction of hit reads of the top family.
-        min_te_coverage: Lowest median TE coverage of spanning calls.
+        min_te_coverage: Lowest median TE coverage of a call (either tier).
+        shared_read_window: Distance (bp) beyond which a stronger call's
+            claim on a read removes it from a weaker call (rule 10); 0
+            disables the shared-reads filter.
     """
 
     min_support: int
@@ -210,15 +228,17 @@ class CallParams:
     min_te_reads_fraction: float = 0.80
     min_family_fraction: float = 0.80
     min_te_coverage: float = 0.80
+    shared_read_window: int = 500_000
 
     def __post_init__(self) -> None:
         """Reject a support below 1, a negative window or a fraction outside [0, 1]."""
         if self.min_support < 1:
             raise ValueError(f"min_support must be at least 1, got {self.min_support}")
-        if self.merge_window < 0:
-            raise ValueError(
-                f"merge_window must be at least 0, got {self.merge_window}"
-            )
+        for window in ("merge_window", "shared_read_window"):
+            if getattr(self, window) < 0:
+                raise ValueError(
+                    f"{window} must be at least 0, got {getattr(self, window)}"
+                )
         for name in ("min_te_identity", "min_te_reads_fraction",
                      "min_family_fraction", "min_te_coverage"):  # fmt: skip
             value = getattr(self, name)
@@ -345,7 +365,7 @@ def _make_call(group: list[Cluster], facts: Mapping[str, SignatureFacts],
         FilterReason.FAMILY_DISCORDANT: hits > 0
         and vote.family_fraction < params.min_family_fraction,
         FilterReason.LOW_SUPPORT: vote.n_reads < params.min_support,
-        FilterReason.LOW_TE_FRACTION: spanning and coverage < params.min_te_coverage,
+        FilterReason.LOW_TE_FRACTION: coverage < params.min_te_coverage,
     }
     kinds = [facts[sid].kind for sid in sig_ids]
     sides = [facts[sid].clip_side for sid in sig_ids
@@ -356,9 +376,10 @@ def _make_call(group: list[Cluster], facts: Mapping[str, SignatureFacts],
         locus=Locus(key[0], key[1], position, position, "+"),
         tier=CallTier.SPANNING if spanning else CallTier.CLIP_ONLY,
         # DUPLICATE and REF_TE_BOUNDARY are set later, by lr-place
-        # (dedup_sites, flag_ref_te_boundary), never here.
+        # (dedup_sites, flag_ref_te_boundary), never here; SHARED_READS by
+        # _flag_shared_reads, once every call is made.
         filters=tuple(r for r in FilterReason
-                      if r not in _PLACE_REASONS and checks[r]),  # fmt: skip
+                      if r not in _LATER_REASONS and checks[r]),  # fmt: skip
         family=vote.family,
         te_strand=vote.strand,
         family_fraction=vote.family_fraction,
@@ -376,6 +397,43 @@ def _make_call(group: list[Cluster], facts: Mapping[str, SignatureFacts],
         nested=hits > 0 and 2 * n_nested >= hits,
         cluster_ids=tuple(c.cluster_id for c in group),
     )  # fmt: skip
+
+
+def _strength(call: Call) -> tuple[int, float, int, str]:
+    """Rule 10 rank key: smaller is stronger."""
+    if call.tier is CallTier.SPANNING:
+        tier = 0
+    elif call.n_clip_left > 0 and call.n_clip_right > 0:
+        tier = 1
+    else:
+        tier = 2
+    return (tier, -call.median_te_coverage, -call.n_reads, call.call_id)
+
+
+def _flag_shared_reads(calls: list[Call], reads: Mapping[str, frozenset[str]],
+                       params: CallParams) -> list[Call]:  # fmt: skip
+    """Add ``SHARED_READS`` to PASS calls whose reads stronger, distant calls hold.
+
+    ``reads`` maps call id to the call's read ids. Returns ``calls`` in the
+    same order (rule 10).
+    """
+    window = params.shared_read_window
+    if window == 0:
+        return calls
+    claims: dict[str, list[tuple[tuple[str, str], int]]] = {}
+    shared: set[str] = set()
+    for call in sorted((c for c in calls if c.passed), key=_strength):
+        key, pos = call.locus.key, call.locus.start
+        own = [r for r in reads[call.call_id]
+               if not any(k != key or abs(p - pos) > window
+                          for k, p in claims.get(r, ()))]  # fmt: skip
+        if len(own) < params.min_support:
+            shared.add(call.call_id)  # a filtered call claims nothing
+            continue
+        for r in reads[call.call_id]:
+            claims.setdefault(r, []).append((key, pos))
+    return [replace(c, filters=(*c.filters, FilterReason.SHARED_READS))
+            if c.call_id in shared else c for c in calls]  # fmt: skip
 
 
 def call_clusters(
@@ -407,17 +465,27 @@ def call_clusters(
                 if sid not in table:
                     raise ValueError(f"cluster {c.cluster_id!r}: signature "
                                      f"{sid!r} missing from {name}")  # fmt: skip
-    calls = [
-        _make_call(g, facts, te, params)
-        for g in _group_clusters(clusters, facts, te, params.merge_window)
-    ]
-    calls.sort(key=lambda c: (*c.locus.key, c.locus.start, c.cluster_ids[0]))
+    # Read sets only for PASS calls (rule 10 looks at no other call): on a
+    # real genome nearly all ~460k calls are filtered.
+    made = []
+    for g in _group_clusters(clusters, facts, te, params.merge_window):
+        call = _make_call(g, facts, te, params)
+        call_reads: frozenset[str] = frozenset()
+        if call.passed and params.shared_read_window:
+            call_reads = frozenset(
+                facts[sid].read_id for c in g for sid in c.signature_ids
+            )
+        made.append((call, call_reads))
+    made.sort(key=lambda m: (*m[0].locus.key, m[0].locus.start, m[0].cluster_ids[0]))
     out: list[Call] = []
+    reads: dict[str, frozenset[str]] = {}
     used: dict[str, int] = {}
-    for call in calls:
+    for call, call_reads in made:
         locus = call.locus
         base = f"{locus.reference_id}:{locus.sequence_id}:{locus.start}"
         n = used.get(base, 0)
         used[base] = n + 1
-        out.append(replace(call, call_id=base if n == 0 else f"{base}.{n}"))
-    return out
+        call_id = base if n == 0 else f"{base}.{n}"
+        out.append(replace(call, call_id=call_id))
+        reads[call_id] = call_reads
+    return _flag_shared_reads(out, reads, params)

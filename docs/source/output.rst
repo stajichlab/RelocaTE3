@@ -68,6 +68,40 @@ call position, no TSD or consensus, no FASTA record) and genotype class
 are zeros, and the schema line records ``unannotated_genotyped=no``. Only
 PASS sites and absent annotated copies reach ``results/``.
 
+Long-read filters
+~~~~~~~~~~~~~~~~~
+
+The ``filter`` column of ``calls``, ``sites`` and ``genotypes`` is ``PASS``
+or a comma-separated list of these reasons, in this order:
+
+``no_te_hit``
+    No read's inserted or clipped sequence hits the TE library (lr-call).
+``few_te_reads``
+    Fewer than 80% of the call's reads hit the TE library (lr-call).
+``family_discordant``
+    The top TE family holds fewer than 80% of the reads with a hit (lr-call).
+``low_support``
+    Fewer reads than ``lr-call --min-support`` (default 2 for ``hifi`` and
+    ``ont-hq``, 3 for ``ont`` and ``clr``).
+``low_te_fraction``
+    Median TE coverage of the reads' inserted (spanning calls) or clipped
+    (clip-only calls) sequence below ``lr-call --min-te-coverage``
+    (0.80). Applies to clip-only calls since L8; before, spanning calls
+    only.
+``duplicate``
+    A nearby PASS site of the same family with more reads was kept as the
+    same insertion (lr-place).
+``ref_te_boundary``
+    A clip-only call inside or at the edge of an annotated reference copy of
+    the same family (lr-place, with a reference TE annotation).
+``shared_reads``
+    Since L8: after the other lr-call filters, fewer than the minimum reads
+    are left once reads already held by stronger calls on another sequence
+    or more than ``--shared-read-window`` bp away (default 500000; ``0``
+    off) are removed. Such "ghost" calls come from reads with a
+    supplementary alignment onto another copy of the repeat. Never combined
+    with another reason.
+
 GFF3 attribute fields
 ---------------------
 

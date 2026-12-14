@@ -542,6 +542,7 @@ def cmd_lr_call(args: argparse.Namespace) -> int:
             min_te_reads_fraction=args.min_te_reads_fraction,
             min_family_fraction=args.min_family_fraction,
             min_te_coverage=args.min_te_coverage,
+            shared_read_window=args.shared_read_window,
         )  # fmt: skip
         log.info("call parameters (%s): %s", read_type, params)
         facts = {s.signature_id: SignatureFacts.of(s) for s in signatures}
@@ -550,6 +551,9 @@ def cmd_lr_call(args: argparse.Namespace) -> int:
         counts.records_out = write_calls(
             out, calls, read_type=read_type, reference_id=sig_meta["reference_id"]
         )
+    n_shared = sum(FilterReason.SHARED_READS in c.filters for c in calls)
+    log.info("shared_reads: %d calls filtered (window %d bp)", n_shared,
+             params.shared_read_window)  # fmt: skip
     by_tier = Counter((str(c.tier), "PASS" if c.passed else "filtered") for c in calls)
     log.info("calls by tier: %s",
              ", ".join(f"{t} {p} {n}" for (t, p), n in sorted(by_tier.items())))  # fmt: skip
@@ -1283,7 +1287,13 @@ def _menu_lr_call(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--min-family-fraction", type=float, default=0.80,
                         help="Lowest fraction of hit reads of the top family")  # fmt: skip
     parser.add_argument("--min-te-coverage", type=float, default=0.80,
-                        help="Lowest median TE coverage of a spanning call")  # fmt: skip
+                        help="Lowest median TE coverage of a call (spanning "
+                        "or clip-only)")  # fmt: skip
+    parser.add_argument("--shared-read-window", type=int, default=500_000,
+                        help="A PASS call whose reads are held by stronger calls "
+                        "on another sequence or more than this many bp away, "
+                        "leaving fewer than --min-support, is filtered "
+                        "shared_reads (0: off)")  # fmt: skip
     parser.set_defaults(func=cmd_lr_call)
     return parser
 

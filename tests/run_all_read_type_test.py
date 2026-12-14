@@ -133,6 +133,7 @@ def test_all_offending_short_read_options_are_listed(tmp_path: Path, caplog) -> 
     (["--consensus-engine", "spoa"], "--consensus-engine"),
     (["--min-depth", "3"], "--min-depth"),
     (["--bam", "a.bam"], "--bam"),
+    (["--shared-read-window", "1000"], "--shared-read-window"),
 ])  # fmt: skip
 def test_long_read_option_rejected_with_short(
     tmp_path: Path, caplog, flags: list[str], named: str
@@ -366,6 +367,29 @@ def test_long_min_depth_below_one_rejected(tmp_path: Path, caplog, depth: str) -
     assert _run_all(tmp_path, "--read-type", "hifi", f"--min-depth={depth}") == 1
     assert "--min-depth must be at least 1" in caplog.text
     assert not (tmp_path / "out").exists()
+
+
+def test_long_shared_read_window_below_zero_rejected(tmp_path: Path, caplog) -> None:
+    assert _run_all(tmp_path, "--read-type", "hifi", "--shared-read-window=-1") == 1
+    assert "--shared-read-window must be at least 0" in caplog.text
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("extra", "value"), [
+    ([], "500000"), (["--shared-read-window", "0"], "0"),
+    (["--shared-read-window", "1000"], "1000"),
+])  # fmt: skip
+def test_run_all_passes_shared_read_window_to_lr_call(
+    tmp_path: Path, extra: list[str], value: str
+) -> None:
+    from RelocaTE3.longread.run import plan_stages
+
+    args = cli.build_parser().parse_args(
+        ["run-all", "--read-type", "hifi", "-1", "r.fq", "-T", "te.fa", "-g",
+         "g.fa", "-n", "S", "-o", str(tmp_path / "out"), *extra])  # fmt: skip
+    (call,) = [s for s in plan_stages(args) if s.label == "lr-call"]
+    i = call.argv.index("--shared-read-window")
+    assert call.argv[i + 1] == value
 
 
 def test_long_family_map_must_exist(tmp_path: Path, caplog) -> None:

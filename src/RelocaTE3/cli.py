@@ -724,6 +724,15 @@ def _add_long_read_args(
         help="Long reads only: minimum reads at a site to genotype it "
         "(lr-genotype, lr-absence; default: theirs, 5)",
     )
+    lr.add_argument(
+        "--shared-read-window",
+        dest="shared_read_window",
+        type=int,
+        default=500_000,
+        help="Long reads only: lr-call filters a call (shared_reads) whose "
+        "reads stronger calls on another sequence or more than this many bp "
+        "away hold (0: off)",
+    )
 
 
 def _menu_run_all(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -1348,7 +1357,9 @@ SHORT_ONLY_DESTS = frozenset({
     "require_both_junctions", "genotype", "genotype_bam", "excision",
     "bcftools",
 })  # fmt: skip
-LONG_ONLY_DESTS = frozenset({"bam", "family_map", "consensus_engine", "min_depth"})
+LONG_ONLY_DESTS = frozenset({
+    "bam", "family_map", "consensus_engine", "min_depth", "shared_read_window",
+})  # fmt: skip
 
 
 def _option_defaults(menu) -> dict[str, tuple[object, str]]:
@@ -1424,12 +1435,16 @@ def _check_run_all_read_type(args: argparse.Namespace) -> None:
 def _check_long_read_options(args: argparse.Namespace) -> None:
     """Check the long-read option values before any stage runs.
 
-    ``--min-depth`` at least 1; ``--family-map`` and ``--bam`` exist; the
-    ``--bam`` has its index next to it (as lr-align requires).
+    ``--min-depth`` at least 1; ``--shared-read-window`` at least 0;
+    ``--family-map`` and ``--bam`` exist; the ``--bam`` has its index next
+    to it (as lr-align requires).
     """
     min_depth = getattr(args, "min_depth", None)
     if min_depth is not None and min_depth < 1:
         raise ValueError(f"--min-depth must be at least 1, got {min_depth}")
+    window = getattr(args, "shared_read_window", 0)
+    if window < 0:
+        raise ValueError(f"--shared-read-window must be at least 0, got {window}")
     family_map = getattr(args, "family_map", None)
     if family_map and not Path(family_map).is_file():
         raise ValueError(f"--family-map not found: {family_map}")

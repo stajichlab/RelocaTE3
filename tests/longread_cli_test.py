@@ -515,8 +515,10 @@ def test_lr_call_on_hand_written_tables(
     assert meta["read_type"] == "hifi" and meta["reference_id"] == "ref"
     assert [(c.locus.start, c.tier, c.family, c.filters) for c in calls] == [
         (5001, CallTier.SPANNING, "synTE", ()),
+        # L8: clip-only coverage 0.0 < 0.80 now also gives LOW_TE_FRACTION
         (20_000, CallTier.CLIP_ONLY, NO_HIT,
-         (FilterReason.NO_TE_HIT, FilterReason.LOW_SUPPORT)),
+         (FilterReason.NO_TE_HIT, FilterReason.LOW_SUPPORT,
+          FilterReason.LOW_TE_FRACTION)),
     ]  # fmt: skip
     assert calls[0].n_reads == 3 and calls[0].median_identity == 0.95
     row = _timing(out)[0]
@@ -533,6 +535,44 @@ def test_lr_call_thresholds_from_options(tmp_path: Path) -> None:
     first = next(iter(calls))
     assert first.family == NO_HIT  # every hit is below 0.96 identity
     assert FilterReason.LOW_SUPPORT in first.filters
+
+
+def _ghost_tables(tmp_path: Path) -> list[str]:
+    """3 reads with a synTE INS at chr1:5000; the same reads clip at 620000."""
+    spanning = [_ins(f"s{i}", f"m54:1/ccs:{i}", 5000) for i in range(3)]
+    ghost = [_clip(f"c{i}", f"m54:1/ccs:{i}", 620_000) for i in range(3)]
+    paths = {k: tmp_path / f"in.{k}.tsv.gz" for k in ("clusters", "sigs", "hits")}
+    write_signatures(paths["sigs"], [*spanning, *ghost], read_type=ReadType.HIFI,
+                     reference_id="ref")  # fmt: skip
+    write_te_hits(paths["hits"], [_hit(s) for s in (*spanning, *ghost)],
+                  read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
+    write_clusters(paths["clusters"], [_cluster("k1", 5000, spanning),
+                                       _cluster("k2", 620_000, ghost)],
+                   read_type=ReadType.HIFI, reference_id="ref")  # fmt: skip
+    return ["--clusters", str(paths["clusters"]), "--signatures", str(paths["sigs"]),
+            "--te-hits", str(paths["hits"])]  # fmt: skip
+
+
+@pytest.mark.parametrize(("window", "ghost_filters"), [
+    (None, (FilterReason.SHARED_READS,)),  # default 500000: 615 kb is beyond it
+    ("1000000", ()),
+    ("0", ()),
+])  # fmt: skip
+def test_lr_call_shared_read_window(tmp_path: Path, caplog, window: str | None,
+                                    ghost_filters: tuple) -> None:  # fmt: skip
+    caplog.set_level("INFO")
+    out = tmp_path / "o"
+    extra = [] if window is None else ["--shared-read-window", window]
+    assert main(["lr-call", "--sample", "S", "-o", str(out),
+                 *_ghost_tables(tmp_path), *extra]) == 0  # fmt: skip
+    _, calls = read_calls(out / "S.calls.tsv.gz")
+    calls = list(calls)
+    assert [(c.locus.start, c.filters) for c in calls] == [
+        (5000, ()), (620_000, ghost_filters)]  # fmt: skip
+    assert calls[1].n_reads == 3
+    n = len(ghost_filters)
+    assert f"shared_reads: {n} calls filtered (window {window or 500000} bp)" in (
+        caplog.text)  # fmt: skip
 
 
 def test_lr_call_refuses_existing_output(tmp_path: Path) -> None:
@@ -1396,7 +1436,7 @@ def test_lr_call_rejects_hit_for_unknown_signature(
 @pytest.mark.parametrize("option", [
     ["--min-support", "0"], ["--merge-window", "-1"], ["--min-te-identity", "1.5"],
     ["--min-te-reads-fraction", "-0.1"], ["--min-family-fraction", "2"],
-    ["--min-te-coverage", "1.01"],
+    ["--min-te-coverage", "1.01"], ["--shared-read-window", "-1"],
 ])  # fmt: skip
 def test_lr_call_rejects_bad_params(option: list[str], tmp_path: Path) -> None:
     out = tmp_path / "o"
@@ -1405,3 +1445,28 @@ def test_lr_call_rejects_bad_params(option: list[str], tmp_path: Path) -> None:
     assert rc == 1
     assert _timing(out)[0]["status"] == "ValueError"
     assert not (out / "S.calls.tsv.gz").exists()
+
+
+def test_shared_read_window_defaults_agree() -> None:
+    """CallParams, lr-call, run-all and nextflow.config share one default."""
+    import argparse
+    import re
+
+    from RelocaTE3 import cli as top
+    from RelocaTE3.longread.call import CallParams
+    from RelocaTE3.longread.cli import _menu_lr_call
+
+    params = CallParams(min_support=1, min_te_identity=0.8, merge_window=0)
+    lr_call = argparse.ArgumentParser()
+    _menu_lr_call(lr_call)
+    run_all = argparse.ArgumentParser()
+    top._menu_run_all(run_all)
+    config = (Path(__file__).resolve().parent.parent / "nextflow.config").read_text()
+    (nf,) = re.findall(r"^\s*shared_read_window\s*=\s*(\d+)\s*$", config, re.M)
+    defaults = {
+        "CallParams": params.shared_read_window,
+        "lr-call": lr_call.get_default("shared_read_window"),
+        "run-all": run_all.get_default("shared_read_window"),
+        "nextflow.config": int(nf),
+    }
+    assert set(defaults.values()) == {500_000}, defaults

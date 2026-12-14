@@ -255,6 +255,11 @@ class FilterReason(str, Enum):
     # call inside or at the boundary of a same-family reference copy
     # (place.py rule 19).
     REF_TE_BOUNDARY = "ref_te_boundary"
+    # Set by lr-call after every other filter, only on calls with no other
+    # filter (so always alone): a call whose reads are claimed by stronger
+    # calls on another sequence or beyond --shared-read-window (call.py
+    # rule 10, L8). Such calls are never placed, so lr-place adds nothing.
+    SHARED_READS = "shared_reads"
 
     def __str__(self) -> str:
         """Return the value, so text output is the same on every Python."""

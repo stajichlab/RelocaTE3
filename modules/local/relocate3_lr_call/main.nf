@@ -3,6 +3,7 @@
  *
  *   relocaTE3 lr-call --sample <id> -o longread --clusters <id>.clusters.tsv.gz
  *       --signatures <id>.signatures.tsv.gz --te-hits <id>.te_hits.tsv.gz
+ *       --shared-read-window <params.shared_read_window>
  *
  * Input:  [ meta, clusters, signatures, te_hits ]
  * Output: calls    [ meta, longread/<id>.calls.tsv.gz ]
@@ -30,7 +31,8 @@ process RELOCATE3_LR_CALL {
         -o longread \\
         --clusters ${clusters} \\
         --signatures ${signatures} \\
-        --te-hits ${te_hits}
+        --te-hits ${te_hits} \\
+        --shared-read-window ${params.shared_read_window}
 
     cat <<-END_VERSIONS > versions.yml
     "${task.process}":

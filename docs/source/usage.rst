@@ -129,8 +129,11 @@ Options:
 - Long-read only: ``--bam`` (instead of ``-1``; give one of the two),
   ``--family-map TSV`` (annotation name → TE-library family; needs
   ``--repeatmasker``), ``--consensus-engine {auto,abpoa,spoa}`` (``lr-place``;
-  ``auto`` uses abPOA when it runs on the CPU, which needs AVX2, else spoa)
-  and ``--min-depth N`` (``lr-genotype``, ``lr-absence``; default 5).
+  ``auto`` uses abPOA when it runs on the CPU, which needs AVX2, else spoa),
+  ``--min-depth N`` (``lr-genotype``, ``lr-absence``; default 5) and
+  ``--shared-read-window BP`` (``lr-call``; default 500000, 0 off: a call
+  whose reads are held by a stronger call on another sequence or farther
+  away is filtered ``shared_reads``).
 - Short-read only, refused with a long-read type: ``-2``, ``--te-aligner``,
   ``--te-opts``, ``--min-match``, ``--min-trimmed``, ``--mismatch``,
   ``--genome-aligner``, ``--genome-opts``, ``--tsd``, ``-s/--size``,
