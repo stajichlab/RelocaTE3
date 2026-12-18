@@ -3,7 +3,7 @@
 Status: historical narrative + completed-phase log. **Forward-looking work has moved to two focused roadmap docs — read those first if you are planning what to build next:**
 
 - **`plans/PERFORMANCE.md`** — R2 parity work, simulated-data benchmarking, fragmentation fix, precision investigation, CLI-file consolidation.
-- **`plans/FEATURES.md`** — Rust acceleration, Nextflow orchestration, long-read (ONT + PacBio) support, pangenome-aware calling.
+- **`plans/FEATURES.md`** — capability roadmap and the single source of truth for feature order (provisional).
 
 RelocaTE3 is a ground-up modernization of RelocaTE2 (in `../RelocaTE2`), a tool
 that maps transposable element (TE) insertion polymorphisms from short-read
@@ -206,6 +206,7 @@ src/RelocaTE3/
 > RepeatMasker and genotyping (homo/heterozygous/somatic) are in place. Pure Python,
 > only minimap2 + samtools. Next: Phase 6 (docs/provenance polish), then 7–8
 > (Rust/Nextflow).
+> *(Superseded by `plans/FEATURES.md` for feature order.)*
 
 > Recall investigation (2026-06-10): the recall gap was **not** an aligner problem.
 > Short junction flanks (10–25 bp) can't be uniquely placed in a 2 Mb genome by any
@@ -418,6 +419,9 @@ reference, and genotyped calls within tolerance, all in pure Python with only
 minimap2 + samtools (+ bedtools) as external binaries.
 
 ### Phase 7 — Rust acceleration (after the reference is frozen)
+
+> *Superseded by `plans/FEATURES.md` for feature order.*
+
 - Profile; the hot paths are (a) BAM iteration + per-read trimming/scoring and
   (b) clustering + TSD over dense read pileups.
 - Implement those in a Rust crate exposed to Python via **PyO3/maturin** (use
@@ -429,6 +433,9 @@ minimap2 + samtools (+ bedtools) as external binaries.
   set; add a CI job asserting this.
 
 ### Phase 8 — Nextflow scatter (parallel/cluster) + single-node parity
+
+> *Superseded by `plans/FEATURES.md` for feature order.*
+
 - Wrap the Phase 6 subcommands in a DSL2 workflow: scatter Step 3 by read chunk,
   Step 5/6 by chromosome, then gather. Each process is one `relocaTE3` subcommand
   — no logic in the workflow itself.

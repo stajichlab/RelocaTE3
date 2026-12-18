@@ -10,14 +10,27 @@ this document as planning history, not a statement of validated capabilities.
 
 ## Ordering rule
 
-Each feature below has real design surface. Do them **in order**. Skipping earlier features to reach later ones (e.g. "let's do pangenomes before Nextflow because it's exciting") ships shaky infrastructure. The ordering below is chosen so each feature's design work builds on the previous one:
+**This file is the single source of truth for the feature order; other docs point here.**
 
-1. **Rust acceleration** — profile, then rewrite hotspots. No new capabilities, just speed & memory.
-2. **Nextflow orchestration** — turn R3 from a "run this CLI" tool into a "point at a sample sheet and go" pipeline.
-3. **Long-read support (ONT + PacBio)** — new data modality, but the pipeline shape is unchanged.
-4. **Pangenome-aware calling** — new reference model, changes what "insertion location" even means.
+**PROVISIONAL (user, 2026-12-18); pangenome last because it is expected to take longest; revisit after long reads ship.**
 
-## Prerequisite for all four
+1. **Nextflow orchestration** (Feature 2) — done; released in v0.3.0rc1.
+2. **Long-read support, ONT + PacBio** (Feature 3) — milestones L2 to L8 merged; not yet released.
+3. **Multiple reference genomes** (Feature 5) — issue #58; the first step before pangenome input.
+4. **Rust acceleration** (Feature 1) — profile, then rewrite hotspots. No new capabilities, just speed & memory.
+5. **Pangenome-aware calling** (Feature 4) — issue #59; new reference model, changes what "insertion location" even means.
+
+Feature numbers below are section labels, not the order; they are kept so existing references (for example F3-M1) still resolve.
+
+Do them in this order. Skipping ahead (for example, pangenome before multiple reference genomes) ships shaky infrastructure.
+
+Dependencies:
+- Pangenome after multiple reference genomes: issue #58 says "This is the first step before adding pangenome inputs."
+- Whether Rust must wait for the long-read algorithms to be stable: not documented.
+
+Superseded: the earlier order in this file (Rust, Nextflow, long reads, pangenome) and the order in `PLAN.md` Phases 7 and 8.
+
+## Prerequisite for all features
 
 The simulated benchmark panel from `plans/PERFORMANCE.md` Priority 1 must exist before starting any feature here. Every one of these introduces changes that could regress recall/precision; without ground truth you cannot tell whether a Rust port is correct, whether Nextflow is running the same pipeline as the CLI, whether long-read calls are real, or whether pangenome projection is honest.
 
@@ -232,6 +245,14 @@ Two related capabilities:
 - **Locityper**, **PanTax** — tools that answer "which strain / haplotype does this sample carry?" — analogous question, different biological domain.
 
 ---
+
+## Feature 5: Multiple reference genomes
+
+Source: issue #58 ("Add Multi-Reference Genome Input"). No design is written; this section only records the issue.
+
+- Users supply several FASTA files as reference genomes. RelocaTE3 then reports not just that a TE is "reference", but which reference or references the queried TE belongs to.
+- Output representation: not decided. The issue says VCF may work.
+- Relationship to Feature 4: "the first step before adding pangenome inputs" (issue #58).
 
 ## Cross-cutting design considerations
 

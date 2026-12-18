@@ -6,7 +6,7 @@ This directory contains RelocaTE3 development plans, both long-lived roadmaps an
 
 - **`PLAN.md`** — historical narrative and phase-by-phase status of every completed piece of R3 (Phase 0 → 4 done, Phase 5+ ongoing).
 - **`PERFORMANCE.md`** — active parity work + simulated-data benchmarking. What to work on next before capability features.
-- **`FEATURES.md`** — future capability roadmap: Rust acceleration, Nextflow orchestration, long-read support, pangenome-aware calling.
+- **`FEATURES.md`** — future capability roadmap and the single source of truth for feature order (provisional).
 
 ## Dated execution plans
 

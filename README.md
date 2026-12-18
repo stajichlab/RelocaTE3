@@ -22,8 +22,8 @@ placement, but the aligner for each stage is selectable: `minimap2`, `bwa`,
 > `run-all`/`run-batch --read-type` and the Nextflow pipeline ("Long reads"
 > below; not yet released). They are tested on simulated rice data only;
 > validation on real long-read data lives in the separate relocate-benchmark
-> repository. See `plans/PLAN.md` for the roadmap (multiple reference genomes,
-> a pangenome reference, Rust acceleration).
+> repository. See `plans/FEATURES.md` for the roadmap (multiple reference genomes,
+> Rust acceleration, a pangenome reference).
 
 ## Installation
 
