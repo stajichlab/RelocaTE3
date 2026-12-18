@@ -178,7 +178,7 @@ Still deferred from `PLAN.md`. Whether it matters is a question the simulated pa
 ## Cross-references
 
 - Historical narrative & completed work: `plans/PLAN.md`
-- Long-term capability roadmap (Rust, Nextflow, long reads, pangenomes): `plans/FEATURES.md`
+- Long-term capability roadmap and feature order: `plans/FEATURES.md`
 - Completed parity plans (executed, in-tree for the audit trail):
   - `plans/2026-06-24-tsd-depth-inference.md`
   - `plans/2026-06-25-tsd-class-path-port.md`
